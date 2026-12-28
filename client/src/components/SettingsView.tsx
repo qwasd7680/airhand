@@ -820,6 +820,7 @@ function ServerPage() {
               desc={<>
                 <span className="mono">{r.server}</span>
                 {!pinned && <span className="badge warn" title={t("server.unpinnedHint")}>{t("server.unpinned")}</span>}
+                {index === 0 && api.serverSettings && <span className="block">{t("server.primaryHint")}</span>}
                 {r.problem && <span className="block field-error">{problemText(r.problem)} · {t(r.status.state === "connecting" ? "server.retrying" : "server.retryLater")}</span>}
                 {api.serverSettings && inUse && <span className="block">{t("server.inUse")}</span>}
               </>}>

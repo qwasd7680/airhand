@@ -15,6 +15,14 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 > [!NOTE]
 > **开发中。** 中转服务器、客户端和网页服务须从同一版 v10 源码构建，不能混用早期构建。视频每帧独占一条 QUIC 流。[协议版本](docs/development.zh-CN.md#协议版本)
 
+## 关于此 Fork
+
+本仓库（`qwasd7680/airhand`）基于上游 [sqlpxc/airhand](https://github.com/sqlpxc/airhand) 修改，主要改动如下：
+
+- **macOS → Windows DualSense 原生 USB 透传（实验性）**：保留原有 Xbox 360 兼容模式，在远程桌面工具栏的手柄菜单中可手动开启 **「DualSense 原生透传（实验性）」**。通过 macOS `IOHID` + `CoreAudio`（48 kHz 四声道输出 / 双声道录音）与 Windows USB/IP 复合设备模拟（`054C:0CE6`），支持游戏原生识别 DualSense、自适应扳机、HD 精细触觉反馈、触摸板、陀螺仪/加速度计、RGB 灯条、内置扬声器/3.5mm 耳机，以及可选的手柄麦克风透传。
+- **界面文案优化**：优化手柄转发与自建中转服务器相关提示，明确区分「修改主服务器配置」与「添加附加服务器」。
+- **桌面端打包与发布工作流**：新增 `.github/workflows/desktop.yml`，无需预设中转服务器变量即可通过 GitHub Actions 编译并发布 Windows x64、macOS Apple Silicon (arm64) 与 macOS Intel (x64) 安装包。安装后在「设置 → 服务器」直接点击主服务器右侧的「修改配置」填入自建服务器地址与指纹即可。
+
 ## 性能
 
 从采集到显示，每一环都为低延迟设计：
@@ -50,7 +58,7 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 - **声音**：被控端的系统声音同步到控制端（Opus + 自适应抖动缓冲），看视频时可以打开音画同步。反过来，控制端的麦克风可以转发给 Windows、macOS 14.2+ 和 Linux（PipeWire）被控端，在那里是录音设备 **Airhand Microphone**，供会议软件和语音输入使用：Windows 上是和手柄一样经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 和 usbip-win2 插上的虚拟 USB 麦克风。[详情](docs/usage.zh-CN.md#麦克风)
 - **USB 视频**：在本机 OBS 中选择 **Airhand Screen** 读取远程画面，或把本机摄像头转发成被控端的 **Airhand Camera**。两个方向独立开关，不需要 OBS 插件。[使用方法](docs/usage.zh-CN.md#usb-视频)
 - **USB 键鼠**（Windows）：被控端装了 usbip-win2 时，经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 接入虚拟 USB 键盘和鼠标。没装驱动也能照常控制。[详情](docs/usage.zh-CN.md#windows-安装版)
-- **手柄**：控制端接着的手柄（桌面和网页控制台、Android 手机和电视、iPhone / iPad）经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 作为有线 Xbox 360 手柄插到 Windows、Linux 被控端上，所有游戏看到的都是真手柄，游戏的震动也传回你的手柄。手机上的游戏按键也可以是屏幕上的手柄。Windows 被控端要用 [usbip-win2](https://github.com/vadimgrn/usbip-win2) 驱动，Airhand 的安装包里带着，安装时会问要不要装。[详情](docs/usage.zh-CN.md#手柄)
+- **手柄**：控制端接着的手柄（桌面和网页控制台、Android 手机和电视、iPhone / iPad）经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 作为有线 Xbox 360 手柄插到 Windows、Linux 被控端上，所有游戏看到的都是真手柄，游戏的震动也传回你的手柄。**本 Fork 新增 macOS → Windows 实验性 DualSense 原生 USB 透传模式**，可在手柄菜单中手动切换（支持自适应扳机、HD 触觉、触摸板、陀螺仪、灯光、音频与可选麦克风）。手机上的游戏按键也可以是屏幕上的手柄。Windows 被控端要用 [usbip-win2](https://github.com/vadimgrn/usbip-win2) 驱动，Airhand 的安装包里带着，安装时会问要不要装。[详情](docs/usage.zh-CN.md#手柄)
 - **实用工具**：剪贴板双向同步（文字、桌面端之间的图片，以及粘贴时才传的文件和文件夹）、以键盘输入方式发送剪贴板、系统快捷键（Win、Alt+Tab、Ctrl+Shift+Esc……）、多显示器（可以同时显示、同时操作对方的几个显示器，也可以每个显示器单独一个窗口，放到本机的各个显示器上全屏）、全屏时锁定键盘（Windows 桌面版也可在窗口中锁定）、画质预设
 - **默认安全**：会话端到端加密，中转服务器看不到画面和键盘输入；第一次连接要输入对方 Airhand 主页上的配对码（不经过服务器），之后认得出对方的身份；TLS 1.3 + 证书指纹固定，控制码防暴力猜测；被控端随时能看到谁连着，一键断开
 - **不留痕迹**：关掉窗口后被控端只有一个托盘图标，不留着 WebView；设置保存在 `config.toml` 里（主窗口大小、悬浮条偏好、主页背景和可选的防窥图片另存），其余运行时文件退出时删除；[卸载](docs/usage.zh-CN.md#卸载)后什么都不剩（Windows 用卸载程序，虚拟显示器驱动删不删由你选；macOS 在设置 → 关于里选“卸载 Airhand…”，Linux 两条命令）

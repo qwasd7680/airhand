@@ -123,9 +123,23 @@ Test native support with `cargo test --manifest-path src-tauri/Cargo.toml --lib 
 ### macOS notes
 
 - For just the .app use `npm run tauri build -- --bundles app`; it is built for the machine's own architecture (arm64 on Apple silicon)
-- The app is only ad-hoc signed, not notarized: a copy downloaded or AirDropped to another Mac won't open ("damaged" / "can't be verified"; right-click → Open doesn't help either), so run `xattr -dr com.apple.quarantine /Applications/Airhand.app` once first
-- macOS remembers granted permissions by code signature, and an ad-hoc signature changes with every build: after rebuilding, remove Airhand in System Settings → Privacy & Security and grant the permissions again. For long-term use, put your own Developer ID in `signingIdentity` in `client/src-tauri/tauri.macos.conf.json`
+- Builds use ad-hoc signing by default. After code changes, macOS may still show enabled switches for the old build even though the new one lacks access. You may need to [grant access again](usage.md#updates) when first switching to a stable signature
+- For local builds, list identities with `security find-identity -v -p codesigning`. Set `APPLE_SIGNING_IDENTITY` to the full certificate name before running the usual build command. Local settings have no effect on installers downloaded from GitHub
 - Bundles are signed with the Hardened Runtime, using the entitlements in `client/src-tauri/Entitlements.plist`. Without `com.apple.security.device.audio-input`, macOS denies the microphone silently, without asking
+
+#### Keeping permissions across macOS downloads
+
+`desktop.yml` and `release.yml` share the same signing settings. In the repository that publishes your downloads, open **Settings → Secrets and variables → Actions** and follow the [Tauri signing guide](https://v2.tauri.app/distribute/sign/macos/) to configure these values.
+
+| Type | Name | Value |
+|---|---|---|
+| Variable | `APPLE_SIGNING_IDENTITY` | Full certificate name. For public distribution use `Developer ID Application: Name (Team ID)` |
+| Secret | `APPLE_CERTIFICATE` | Single-line Base64 of the encrypted `.p12` containing the certificate and private key |
+| Secret | `APPLE_CERTIFICATE_PASSWORD` | Password used to export the `.p12` |
+
+Leaving all three empty keeps ad-hoc signing. Partial configuration or failed signature verification stops packaging. Keep the private key, password and Base64 out of the repository. The workflows do not configure Apple notarization, which is a separate step for public distribution.
+
+Keep the same signing identity and bundle ID (`app.airhand.client`). Compare the `designated` line from `codesign -dr- /Applications/Airhand.app` across versions. A requirement consisting only of a `cdhash` ties access to that build.
 
 ## Android (APK)
 

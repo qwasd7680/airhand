@@ -123,9 +123,23 @@ riv-gpu = { path = "../../riv/gpu" }
 ### macOS 说明
 
 - 只要 .app 时用 `npm run tauri build -- --bundles app`；构建的是本机的架构（Apple 芯片是 arm64）
-- 程序只做了临时签名（ad-hoc），没有经过 Apple 公证：下载或隔空投送到别的 Mac 上会打不开（提示“已损坏”或“无法验证”，在访达里右键 → 打开也没用），要先执行一次 `xattr -dr com.apple.quarantine /Applications/Airhand.app`
-- 系统按签名记住授予的权限，而临时签名每次构建都会变：重新构建后要在“系统设置 → 隐私与安全性”里把 Airhand 删掉再重新授权。长期使用的话，在 `client/src-tauri/tauri.macos.conf.json` 里把 `signingIdentity` 换成自己的开发者证书
+- 默认使用临时签名（ad-hoc）。代码变更后，macOS 可能仍显示旧的授权开关，但新版无法沿用。首次换成固定签名时也可能需要[重新授权](usage.zh-CN.md#自动更新)
+- 本机打包时可用 `security find-identity -v -p codesigning` 查看证书。把环境变量 `APPLE_SIGNING_IDENTITY` 设为证书的完整名称，再运行平时的打包命令。只在本机设置不会改变从 GitHub 下载的安装包
 - 打包时默认开启 Hardened Runtime，权利（entitlements）写在 `client/src-tauri/Entitlements.plist` 里。少了 `com.apple.security.device.audio-input` 的话，系统会直接拒绝麦克风，也不弹授权框
+
+#### 让下载的 macOS 安装包沿用授权
+
+`desktop.yml` 和 `release.yml` 共用签名配置。在实际发布安装包的 GitHub 仓库打开 **Settings → Secrets and variables → Actions**，按 [Tauri 签名指南](https://v2.tauri.app/distribute/sign/macos/) 配置以下三项。
+
+| 类型 | 名称 | 内容 |
+|---|---|---|
+| Variable | `APPLE_SIGNING_IDENTITY` | 签名证书的完整名称，公开分发使用 `Developer ID Application: 名称 (团队 ID)` |
+| Secret | `APPLE_CERTIFICATE` | 包含证书和私钥的加密 `.p12` 文件的单行 Base64 |
+| Secret | `APPLE_CERTIFICATE_PASSWORD` | 导出 `.p12` 时设置的密码 |
+
+三项都留空会继续使用临时签名。只填一部分或签名验证失败时会停止打包。不要把私钥、密码或 Base64 写入仓库。工作流未配置 Apple 公证，公开分发还需另行配置公证。
+
+持续使用相同的签名身份和 App 标识 `app.airhand.client`。可用 `codesign -dr- /Applications/Airhand.app` 比较新旧版本的 `designated` 行。若只看到 `cdhash`，授权仍绑定到该次构建。
 
 ## Android（APK）
 

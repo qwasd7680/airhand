@@ -73,8 +73,16 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             npm run tauri -- build
           else
-            npm run tauri -- build --target ${{ matrix.target }}
+            npm run tauri -- build --no-bundle --target ${{ matrix.target }}
           fi
+      - name: Sign and bundle macOS installer
+        if: runner.os == 'macOS'
+        working-directory: client
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: bash ../.github/scripts/bundle-macos.sh "${{ matrix.target }}"
       - name: Verify and collect installer
         run: |
           mkdir -p dist
@@ -155,11 +163,16 @@ jobs:
             echo "## Setup Notes / 使用提示"
             echo ""
             echo "- **Self-hosted relay / 自建中转服务器**: After installing, open **Settings → Server** (**设置 → 服务器**) and click **Edit** (**修改配置**) directly on the **Primary server** (**主服务器**) to enter your relay address and optional SHA-256 certificate fingerprint."
-            echo "- **macOS**: Builds are ad-hoc signed and not notarized. After dragging Airhand into Applications, run once in Terminal:"
+            if [[ "${{ vars.APPLE_SIGNING_IDENTITY != '' }}" == true ]]; then
+              echo "- **macOS**: When switching from an ad-hoc build, grant Screen Recording and Accessibility again once."
+            else
+              echo "- **macOS**: Ad-hoc signing changes with each build. Remove old Airhand entries in Privacy & Security and grant Screen Recording and Accessibility again."
+            fi
+            echo "  This build is not notarized. If macOS blocks opening it, verify the download before running:"
             echo '  ```bash'
             echo '  xattr -dr com.apple.quarantine /Applications/Airhand.app'
             echo '  ```'
-            echo "- **Windows**: Requires the bundled `usbip-win2` driver for virtual gamepads and native DualSense passthrough."
+            echo '- **Windows**: Requires the bundled `usbip-win2` driver for virtual gamepads and native DualSense passthrough.'
           } > notes.md
           cat notes.md
 

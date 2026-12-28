@@ -1,0 +1,91 @@
+name: Desktop installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-arm64
+            runner: xcode-27
+            target: aarch64-apple-darwin
+          - platform: macos-x64
+            runner: xcode-27
+            target: x86_64-apple-darwin
+    defaults:
+      run:
+        shell: bash
+    env:
+      AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER || '127.0.0.1:4433' }}
+      AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: |
+          if [[ -d /Applications/Xcode_27.2.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app
+          fi
+          xcodebuild -version
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        run: |
+          if choco install nasm -y --no-progress; then
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          else
+            echo "::warning::Building without NASM optimizations"
+          fi
+      - name: Build desktop installer
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            npm run tauri -- build
+          else
+            npm run tauri -- build --target ${{ matrix.target }}
+          fi
+      - name: Verify and collect installer
+        run: |
+          mkdir -p dist
+          version=$(node -p "require('./client/src-tauri/tauri.conf.json').version")
+          name="Airhand_${version}_${{ matrix.platform }}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            test -s client/src-tauri/windows/usbip/usbip-win2-setup.exe
+            cp client/src-tauri/target/release/bundle/nsis/*-setup.exe "dist/$name-setup.exe"
+          else
+            bundle="client/src-tauri/target/${{ matrix.target }}/release/bundle"
+            hdiutil verify "$bundle"/dmg/*.dmg
+            cp "$bundle"/dmg/*.dmg "dist/$name.dmg"
+          fi
+          cd dist
+          node -e "const fs = require('node:fs'); for (const f of fs.readdirSync('.').filter(f => /\.(exe|dmg)$/.test(f))) console.log(require('node:crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex') + '  ' + f)" > SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: airhand-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

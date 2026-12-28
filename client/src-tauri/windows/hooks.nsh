@@ -18,8 +18,8 @@
 ; * 安装：复制完文件后运行 `--install`（注册系统服务，config.toml 里开启开机自动启动时才启动服务）或 `--install-user`
 ;   （记下安装位置，按 config.toml 设置登录时自动启动）；config.toml 不存在时新建；
 ; * 升级：复制文件之前运行旧版本的 `--stop`：停下这一份 Airhand（它的服务、托盘），否则 airhand.exe 正在使用，无法覆盖。
-;   升级前本会话里开着托盘的话（它等着的命名事件 Local\Airhand.Quit 在），装好后以登录的用户的身份重新打开：
-;   远程帮别人升级时，连接随之恢复；
+;   升级前本会话里开着托盘的话（它等着的命名事件 Local\Airhand.Quit 在），静默 / 被动升级没有完成页，
+;   装好后以登录的用户的身份重新打开（远程帮别人升级时，连接随之恢复）；交互升级交给完成页的"运行 Airhand"启动一次；
 ; * 卸载：运行 `--uninstall`：删除这一份注册的服务、启动项、安装位置记录，让它的托盘退出。
 ; 卸载（不是升级）时还删除安装目录里程序运行时生成的文件（config.toml）、安装程序和 Tauri 记下的注册表项和应用数据目录
 ; （不管有没有勾选"删除应用程序数据"）、防火墙里为 airhand.exe 添加的规则、任务管理器"启动应用"里对它的启用 / 禁用记录
@@ -510,10 +510,14 @@ FunctionEnd
       MessageBox MB_ICONEXCLAMATION "$(AirhandServiceFailed)" /SD IDOK
     ${EndIf}
   ${EndIf}
-  ; 升级前本会话里开着托盘：以登录的用户的身份重新打开（不是提升了权限的安装程序的身份）。
-  ; 完成页上勾着"运行 Airhand"的话还会再打开一次，单实例只留一个
+  ; 静默（/S）或被动（/P，自动更新）升级没有完成页：如果升级前本会话里开着托盘，
+  ; 在这里以登录的用户的身份重新打开（不是提升了权限的安装程序的身份）。
+  ; 交互安装会进入完成页，由完成页的“运行 Airhand”统一启动一次，避免提前打开及重复启动。
   ${If} $AirhandRelaunch = 1
-    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+    ${EndIf}
   ${EndIf}
 !macroend
 

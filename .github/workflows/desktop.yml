@@ -157,6 +157,7 @@ jobs:
             echo ""
             echo "Based on [sqlpxc/airhand](https://github.com/sqlpxc/airhand):"
             echo "- **Experimental macOS → Windows native DualSense USB passthrough**: Keeps Xbox 360 compatibility mode as default and adds a manual **Native DualSense USB passthrough (experimental)** toggle in the session toolbar gamepad menu (adaptive triggers, HD haptics, touchpad, gyro/accelerometer, RGB lightbar, speaker/headset audio, and optional mic)."
+            echo "- **DualSense haptics**: On macOS, reconnecting or stopping rumble now restores audio haptics, and short effects play even when the audio buffer is only partially filled."
             echo "- **UI copy polish**: Clearer wording for gamepad forwarding and self-hosted relay server settings (explicitly distinguishing editing the Primary server from adding additional servers)."
             echo "- **Desktop release workflow**: Builds Windows x64, macOS arm64, and macOS x64 installers via GitHub Actions without requiring preconfigured relay variables."
             echo ""

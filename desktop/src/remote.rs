@@ -850,6 +850,13 @@ impl Remote {
     }
 
     fn release(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.stop_dualsense();
+        self.release_inputs();
+    }
+
+    // Dismissing More releases ordinary input without unplugging the USB device.
+    fn release_inputs(&mut self) {
         self.pan.stop();
         self.cursor.cancel();
         if let Some(sid) = self.sid()
@@ -860,8 +867,6 @@ impl Remote {
         }
         self.release_mouse();
         self.tools.gamepads = None;
-        #[cfg(target_os = "macos")]
-        self.stop_dualsense();
         let events = self.keyboard.release();
         if let Some(sid) = self.sid()
             && self.terminal.is_none()

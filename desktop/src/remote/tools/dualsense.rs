@@ -21,6 +21,10 @@ impl DualSense {
         self.active.is_some()
     }
 
+    pub(super) fn microphone_enabled(&self) -> bool {
+        self.active.is_some_and(|grant| grant.microphone)
+    }
+
     pub(super) fn cleared(&self) -> Self {
         Self {
             generation: self.generation,
@@ -175,7 +179,29 @@ impl Remote {
 
 #[cfg(test)]
 mod tests {
-    use super::DualSense;
+    use super::{DualSense, Tools};
+
+    #[test]
+    fn native_usb_keeps_polling_without_pinning_more() {
+        for microphone in [false, true] {
+            let mut tools = Tools::default();
+            let generation = tools.dualsense.begin(microphone);
+            for attached in [false, true] {
+                tools.dualsense.active.as_mut().unwrap().attached = attached;
+                assert!(tools.pad_active() && tools.capture_active());
+                assert!(!tools.needs_more_panel());
+                assert_eq!(
+                    tools.more_action().0,
+                    if microphone { "mic" } else { "gamepad-2" }
+                );
+                assert!(tools.dualsense.accepts(generation));
+            }
+            tools.clear_offers();
+            assert!(!tools.pad_active() && !tools.capture_active());
+            assert!(!tools.dualsense.accepts(generation));
+            assert_eq!(tools.more_action().0, "wrench");
+        }
+    }
 
     #[test]
     fn fresh_consent_and_generations_after_reconnect() {

@@ -131,11 +131,45 @@ impl Tools {
     }
 
     pub(super) fn capture_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.dualsense.active() {
+            return true;
+        }
+        self.needs_more_panel()
+    }
+
+    // Native USB stays connected with More closed. Other captures still
+    // keep their stop controls visible until the user dismisses them.
+    pub(super) fn needs_more_panel(&self) -> bool {
         #[cfg(windows)]
         if self.camera_enabled {
             return true;
         }
-        self.pad_active() || self.microphone.is_some()
+        self.gamepads.is_some() || self.microphone.is_some()
+    }
+
+    pub(super) fn more_action(&self) -> (&'static str, &'static str) {
+        #[cfg(target_os = "macos")]
+        if self.dualsense.active() {
+            return if self.dualsense.microphone_enabled() {
+                (
+                    "mic",
+                    tr(
+                        "更多工具 · DualSense 麦克风已开启",
+                        "More tools · DualSense mic enabled",
+                    ),
+                )
+            } else {
+                (
+                    "gamepad-2",
+                    tr(
+                        "更多工具 · DualSense 已启用",
+                        "More tools · DualSense enabled",
+                    ),
+                )
+            };
+        }
+        ("wrench", tr("更多工具", "More tools"))
     }
 }
 

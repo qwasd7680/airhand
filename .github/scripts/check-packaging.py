@@ -60,7 +60,7 @@ class Packaging(unittest.TestCase):
         subprocess.run(["sh", "-n", "packaging/linux/prerm"], cwd=ROOT, check=True)
 
     def test_dualsense_release_inputs_and_artifacts(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/dualsense.yml").read_bytes())
+        workflow = yaml.safe_load((ROOT / ".github/workflows/desktop.yml").read_bytes())
         jobs = workflow["jobs"]
         package = jobs["package"]
         check, = [s for s in package["steps"] if s.get("name", "").startswith("Check release tag")]

@@ -8,9 +8,9 @@
 
 ### DualSense 桌面安装包
 
-[DualSense desktop installers](../.github/workflows/dualsense.yml) 使用原生桌面打包脚本，生成 Windows x64 的 NSIS 安装包、macOS 13+ 的 Apple Silicon 和 Intel DMG，以及 SHA-256 校验文件。Windows 在安装后通过「设置 → 组件」安装 usbip-win2。
+[DualSense desktop installers](../.github/workflows/desktop.yml) 使用原生桌面打包脚本，生成 Windows x64 的 NSIS 安装包、macOS 13+ 的 Apple Silicon 和 Intel DMG，以及 SHA-256 校验文件。Windows 在安装后通过「设置 → 组件」安装 usbip-win2。
 
-- 在 Actions 手动运行，留空 `release_tag` 只生成构建产物。填写如 `v0.6.0-dualsense.1` 的标签，或直接推送该标签，会在三个构建全部成功后创建或更新 GitHub Release。已有标签必须指向所选提交。版本号取自 `desktop/Cargo.toml`。普通版本与 RC 标签仍走上游全平台工作流。
+- 在 Actions 手动运行，留空 `release_tag` 只生成构建产物。填写如 `v0.6.0-dualsense.1` 的标签，或直接推送该标签，会在三个构建全部成功后创建或更新 GitHub Release。手动发布已有标签时，构建会检出标签对应的提交。所选分支只能在该标签之后补充工作流和构建文档修复。版本号取自 `desktop/Cargo.toml`。普通版本与 RC 标签仍走上游全平台工作流。
 - 可选配置仓库变量 `AIRHAND_SERVER`、`AIRHAND_SERVER_FP`。默认使用 `127.0.0.1:4433` 和空指纹，也可以安装后配置中转或直接使用局域网。
 - macOS 默认临时签名。如果要使用固定证书，同时设置变量 `APPLE_SIGNING_IDENTITY`（证书完整名称）、密钥 `APPLE_CERTIFICATE`（含私钥的 Base64 编码 P12）和 `APPLE_CERTIFICATE_PASSWORD`。打包时校验签名身份，随后删除临时钥匙串。工作流不执行 Apple 公证。
 

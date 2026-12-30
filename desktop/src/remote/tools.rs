@@ -11,6 +11,8 @@ use raw_window_handle::HasWindowHandle;
 #[cfg(windows)]
 use {airhand_player::camera::Camera, airhand_proto::session::CameraState};
 
+#[cfg(target_os = "macos")]
+mod dualsense;
 mod menu;
 pub(super) use menu::{button, caption, command, divider, grid, link, section_label, setting};
 
@@ -65,6 +67,8 @@ pub(super) struct Tools {
     usb_missing: [bool; 3],
     microphone: Option<Microphone>,
     mic_generation: u32,
+    #[cfg(target_os = "macos")]
+    dualsense: dualsense::DualSense,
     pads_available: bool,
     pub gamepads: Option<Gamepads>,
     #[cfg(not(windows))]
@@ -109,6 +113,8 @@ impl Tools {
         // Late failures from stopped capture workers must not affect even the
         // first device started after a new host grant on this same connection.
         *self = Self {
+            #[cfg(target_os = "macos")]
+            dualsense: self.dualsense.cleared(),
             mic_generation: self.mic_generation.wrapping_add(1),
             #[cfg(windows)]
             camera_generation: self.camera_generation.wrapping_add(1),
@@ -116,12 +122,20 @@ impl Tools {
         };
     }
 
+    pub(super) fn pad_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.dualsense.active() {
+            return true;
+        }
+        self.gamepads.is_some()
+    }
+
     pub(super) fn capture_active(&self) -> bool {
         #[cfg(windows)]
         if self.camera_enabled {
             return true;
         }
-        self.gamepads.is_some() || self.microphone.is_some()
+        self.pad_active() || self.microphone.is_some()
     }
 }
 
@@ -143,6 +157,8 @@ impl Remote {
         let mut actions = Vec::new();
         if interactive && self.in_control_mode() {
             actions.extend(self.gamepad_button(sid, stop_only, cx));
+            #[cfg(target_os = "macos")]
+            self.dualsense_buttons(sid, stop_only, &mut actions, cx);
             if self.tools.mic_available && (!stop_only || self.tools.microphone.is_some()) {
                 let on = self.tools.microphone.is_some();
                 actions.push(
@@ -718,6 +734,10 @@ impl Remote {
     pub(super) fn gamepad_status(&mut self, state: GamepadSupport) {
         self.tools.usb_missing[2] = state == GamepadSupport::NoDriver;
         self.tools.pads_available = matches!(state, GamepadSupport::Ready | GamepadSupport::Failed);
+        #[cfg(target_os = "macos")]
+        if state != GamepadSupport::Ready {
+            self.revoke_dualsense();
+        }
         if state != GamepadSupport::Ready && self.tools.gamepads.take().is_some() {
             self.notice = Some(
                 tr(
@@ -730,6 +750,10 @@ impl Remote {
     }
 
     fn gamepad_button(&self, sid: u32, stop_only: bool, cx: &mut Context<Self>) -> Option<Button> {
+        #[cfg(target_os = "macos")]
+        if self.tools.dualsense.active() {
+            return None;
+        }
         if self.tools.pads_available && (!stop_only || self.tools.gamepads.is_some()) {
             let pads = self.tools.gamepads.is_some();
             return Some(
@@ -789,7 +813,7 @@ impl Remote {
         let permitted = if self.mouse.capturing() {
             self.can_lock(w)
         } else {
-            self.tools.gamepads.is_none() || self.can_game(w)
+            !self.tools.pad_active() || self.can_game(w)
         };
         if !permitted
             || self.mouse.lock.as_ref().is_some_and(|m| {
@@ -803,8 +827,7 @@ impl Remote {
 
     pub(super) fn start_input(&mut self, w: &Window, kind: GameInput, cx: &mut Context<Self>) {
         let pads = kind == GameInput::Pads;
-        if (pads
-            && (!self.can_game(w) || !self.tools.pads_available || self.tools.gamepads.is_some()))
+        if (pads && (!self.can_game(w) || !self.tools.pads_available || self.tools.pad_active()))
             || (!pads && (!self.can_lock(w) || self.mouse.lock.is_some()))
         {
             return;
@@ -926,7 +949,7 @@ impl Remote {
                     .timer(Duration::from_millis(4))
                     .await;
                 let active = this.update_in(cx, |this, w, cx| {
-                    if this.mouse.lock.is_none() && this.tools.gamepads.is_none() {
+                    if this.mouse.lock.is_none() && !this.tools.pad_active() {
                         return false;
                     }
                     this.check_mouse(w);
@@ -943,7 +966,7 @@ impl Remote {
                         cx.notify();
                         return false;
                     }
-                    if this.mouse.lock.is_none() && this.tools.gamepads.is_none() {
+                    if this.mouse.lock.is_none() && !this.tools.pad_active() {
                         cx.notify();
                         return false;
                     }

@@ -673,6 +673,10 @@ impl Remote {
                 self.camera_status(generation, state)
             }
             SessionEvent::Gamepad { state, .. } if !self.view_only => self.gamepad_status(state),
+            #[cfg(target_os = "macos")]
+            SessionEvent::DualSense { generation, error } if self.in_control_mode() => {
+                self.dualsense_status(generation, error)
+            }
             SessionEvent::Rumble { pad, large, small } => {
                 if let Some(pads) = &self.tools.gamepads {
                     pads.rumble(pad, large, small);
@@ -856,6 +860,8 @@ impl Remote {
         }
         self.release_mouse();
         self.tools.gamepads = None;
+        #[cfg(target_os = "macos")]
+        self.stop_dualsense();
         let events = self.keyboard.release();
         if let Some(sid) = self.sid()
             && self.terminal.is_none()

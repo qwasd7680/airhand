@@ -529,7 +529,7 @@ impl Remote {
             cx.stop_propagation();
             return;
         } else if escape
-            && (self.mouse.capturing() || self.tools.gamepads.is_some() || self.keyboard.locked())
+            && (self.mouse.capturing() || self.tools.pad_active() || self.keyboard.locked())
         {
             if down && !repeat {
                 self.release();

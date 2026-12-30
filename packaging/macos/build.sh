@@ -46,7 +46,18 @@ plutil -insert CFBundleShortVersionString -string "$base" "$plist"
 plutil -insert CFBundleVersion -string "$build" "$plist"
 plutil -insert AirhandVersion -string "$version" "$plist"
 plutil -lint "$plist" packaging/macos/Entitlements.plist
-codesign --force --sign - --options runtime --entitlements packaging/macos/Entitlements.plist "$app"
+if [[ -n "${AIRHAND_SIGNING_KEYCHAIN:-}" ]]; then
+  codesign --force --keychain "$AIRHAND_SIGNING_KEYCHAIN" --sign "${APPLE_SIGNING_IDENTITY:?}" \
+    --options runtime --entitlements packaging/macos/Entitlements.plist "$app"
+  signer=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=//p' | sed -n '1p')
+  requirement=$(codesign -dr- "$app" 2>&1)
+  if [[ "$signer" != "$APPLE_SIGNING_IDENTITY" || "$requirement" != *designated* || "$requirement" == *cdhash* ]]; then
+    echo "::error::Unexpected macOS signing identity or unstable designated requirement."
+    exit 1
+  fi
+else
+  codesign --force --sign - --options runtime --entitlements packaging/macos/Entitlements.plist "$app"
+fi
 codesign --verify --strict --verbose=2 "$app"
 
 ln -s /Applications "$stage/volume/Applications"

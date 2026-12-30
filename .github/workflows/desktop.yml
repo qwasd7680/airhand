@@ -91,13 +91,20 @@ jobs:
         run: |
           cargo test --locked --manifest-path desktop/Cargo.toml -p airhand-host --lib -- \
             config:: single_instance:: management:: status:: local:: login_item:: winsvc:: \
-            runtime::camera:: runtime::ending:: runtime::gate:: runtime::relays:: \
+            runtime::dualsense:: runtime::camera:: runtime::ending:: runtime::gate:: runtime::relays:: \
             runtime::pipeline::tests:: runtime::screen:: runtime::capture::tests::control_wakeup \
             runtime::capture::window::tests::only_high_rates runtime::encoder::mf::events::tests:: \
             runtime::pace:: runtime::virtual_display::layout:: runtime::session::tests:: \
             runtime::encoder::linux:: runtime::encoder::riv:: runtime::input::eis:: \
             runtime::input::keymap:: runtime::input::mackeys:: runtime::input::windows:: \
             --test-threads=1
+      - name: Exercise DualSense PCM output offline
+        if: runner.os == 'macOS'
+        run: |
+          clang -std=gnu11 -fobjc-arc -fblocks desktop/tests/dualsense-playback.m \
+            -framework Foundation -framework CoreFoundation -framework CoreAudio -framework AudioToolbox \
+            -framework AudioUnit -framework AVFoundation -framework IOKit -o "$RUNNER_TEMP/dualsense-test"
+          "$RUNNER_TEMP/dualsense-test"
       - name: Check simultaneous host registrations on two loopback relays
         if: runner.os == 'Linux'
         run: |

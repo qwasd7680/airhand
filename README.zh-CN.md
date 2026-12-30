@@ -22,6 +22,10 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 > [!NOTE]
 > [协议 v10](docs/development.zh-CN.md#协议版本) 仍在开发中。中转服务器、客户端和网页服务须从同一版源码构建。
 
+## DualSense 实验版
+
+本分支基于上游 0.6.0。用 USB 将一只标准 DualSense 接到 Mac，在 Windows 被控端的「设置 → 组件」安装 usbip-win2。两端使用同一版构建后，在 Mac 的远控窗口选择 **更多 → DualSense 原生透传**。手柄麦克风需要单独开启。详见[手柄与真机检查](docs/usage.zh-CN.md#手柄)和[自动打包发布](docs/building.zh-CN.md#dualsense-桌面安装包)。
+
 ## 性能
 
 从采集到显示，每一环都为低延迟设计：

@@ -22,6 +22,10 @@ Join the [Airhand Discord community](https://discord.gg/HJrPpkHB92) to share tip
 > [!NOTE]
 > [Protocol v10](docs/development.md#protocol-versions) is still in development. Build the relay, clients and web service from the same revision.
 
+## Experimental DualSense support
+
+This branch adds wired DualSense passthrough to upstream 0.6.0. Install usbip-win2 under Settings → Components on the Windows host. Connect one standard DualSense to the Mac by USB. Run the same build on both ends and choose **More → DualSense USB** in the Mac session. The controller microphone requires a separate opt-in. See [gamepads](docs/usage.md#gamepads) and [desktop releases](docs/building.md#dualsense-desktop-installers).
+
 ## Performance
 
 Every stage from capture to display is built for low latency:

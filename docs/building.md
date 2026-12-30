@@ -6,6 +6,14 @@ The clients have the **relay server's address and certificate fingerprint** comp
 
 ## Desktop client
 
+### DualSense desktop installers
+
+[DualSense desktop installers](../.github/workflows/dualsense.yml) builds Windows x64 NSIS and macOS 13+ Apple Silicon and Intel DMGs with SHA-256 checksums. Install usbip-win2 separately under Settings → Components on Windows.
+
+- Run the workflow with an empty `release_tag` for artifacts only. Enter a tag such as `v0.6.0-dualsense.1` or push that tag to create or update a GitHub Release after all three builds succeed. Existing tags must point at the selected commit. The version comes from `desktop/Cargo.toml`. Standard and RC tags use the upstream release workflow.
+- Optional repository variables `AIRHAND_SERVER` and `AIRHAND_SERVER_FP` default to `127.0.0.1:4433` and an empty fingerprint. You can configure a relay later or use direct LAN access.
+- macOS defaults to ad-hoc signing. For a persistent identity, set the variable `APPLE_SIGNING_IDENTITY` (full certificate name) and secrets `APPLE_CERTIFICATE` (Base64 P12 including the private key) and `APPLE_CERTIFICATE_PASSWORD` together. The packaging step checks the signer and deletes the temporary keychain. Apple notarization is separate.
+
 ### Requirements
 
 | System | Needs |

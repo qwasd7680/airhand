@@ -59,6 +59,47 @@ class Packaging(unittest.TestCase):
             subprocess.run(["bash", "-n", path], cwd=ROOT, check=True)
         subprocess.run(["sh", "-n", "packaging/linux/prerm"], cwd=ROOT, check=True)
 
+    def test_dualsense_release_inputs_and_artifacts(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/dualsense.yml").read_bytes())
+        jobs = workflow["jobs"]
+        package = jobs["package"]
+        check, = [s for s in package["steps"] if s.get("name", "").startswith("Check release tag")]
+        collect, = [s for s in package["steps"] if s.get("name") == "Collect installer and checksum"]
+        verify, = [s for s in jobs["publish"]["steps"] if s.get("name", "").startswith("Verify installers")]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prepare_build(root, "macos")
+            env = dict(os.environ, GITHUB_ENV=str(root / "env"), GITHUB_STEP_SUMMARY=str(root / "summary"),
+                       GH_REPO="test/airhand", VERSION="1.2.3-rc.4")
+            prefix = "v" + env["VERSION"] + "-dualsense"
+            for tag in ["", prefix, prefix + ".1", "v1.2.3", "v1.0.0-dualsense", prefix + ".1;exit"]:
+                env["TAG"] = tag
+                result = subprocess.run(["bash", "-eu", "-c", check["run"]], env=env, cwd=root, capture_output=True)
+                self.assertEqual(result.returncode == 0, tag in ("", prefix, prefix + ".1"), tag)
+            self.assertEqual((root / "env").read_text().splitlines(), ["VERSION=1.2.3-rc.4"] * 3)
+            env["TAG"] = prefix + ".1"
+            (root / "dist").mkdir()
+            (root / "raw").mkdir()
+            platforms = [row["platform"] for row in package["strategy"]["matrix"]["include"]]
+            self.assertCountEqual(platforms, ["windows-x64", "macos-arm64", "macos-x64"])
+            expected = set()
+            for platform in platforms:
+                windows = platform.startswith("windows")
+                env["RUNNER_OS"] = "Windows" if windows else "macOS"
+                name = f"Airhand_{env['VERSION']}_{platform}" + ("-setup.exe" if windows else ".dmg")
+                expected.add(name)
+                (root / "dist" / name).write_bytes(platform.encode())
+                script = collect["run"].replace("${{ matrix.platform }}", platform)
+                subprocess.run(["bash", "-eu", "-c", script], cwd=root, env=env, check=True)
+                (root / "installers").rename(root / "raw" / ("airhand-" + platform))
+                (root / "dist" / name).unlink()
+            (root / "dist").rmdir()
+            subprocess.run(["bash", "-eu", "-c", verify["run"]], cwd=root, env=env, check=True)
+            self.assertEqual({p.name for p in (root / "dist").iterdir()}, expected | {"SHA256SUMS.txt"})
+            for name in expected:
+                self.assertIn("/" + env["TAG"] + "/" + name, (root / "notes.md").read_text())
+            subprocess.run(["sha256sum", "-c", "SHA256SUMS.txt"], cwd=root / "dist", check=True)
+
     def test_signing_preflight_rejects_partial_configuration(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_bytes())["jobs"]
         check, = [s for s in jobs["prepare"]["steps"] if s.get("name") == "Check signing configuration"]

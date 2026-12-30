@@ -476,6 +476,8 @@ struct Sound {
 }
 
 pub struct Media {
+    #[cfg(target_os = "macos")]
+    dualsense: airhand_link::controller::dualsense::Port,
     tx: Updates,
     cursor_budget: Arc<Semaphore>,
     video: [Mutex<Option<Stream>>; MAX_STREAMS as usize],
@@ -489,6 +491,10 @@ impl Media {
         (
             Arc::new(Self {
                 tx,
+                #[cfg(target_os = "macos")]
+                dualsense: airhand_link::controller::dualsense::Port::new(
+                    crate::gaming::dualsense::run,
+                ),
                 // Cursor images use a slot protocol; silently evicting one
                 // invalidates later references. Bound bytes as well as count.
                 cursor_budget: Arc::new(Semaphore::new(12 * 1024 * 1024)),
@@ -646,6 +652,11 @@ impl Media {
 }
 
 impl SessionUi for Media {
+    #[cfg(target_os = "macos")]
+    fn dualsense(&self) -> Option<&airhand_link::controller::dualsense::Port> {
+        Some(&self.dualsense)
+    }
+
     fn capture_clock_sync(&self, sync: Option<CaptureClockSync>) {
         *self.clock.lock().unwrap() = sync;
     }

@@ -673,6 +673,10 @@ impl Remote {
                 self.camera_status(generation, state)
             }
             SessionEvent::Gamepad { state, .. } if !self.view_only => self.gamepad_status(state),
+            #[cfg(target_os = "macos")]
+            SessionEvent::DualSense { generation, error } if self.in_control_mode() => {
+                self.dualsense_status(generation, error)
+            }
             SessionEvent::Rumble { pad, large, small } => {
                 if let Some(pads) = &self.tools.gamepads {
                     pads.rumble(pad, large, small);
@@ -846,6 +850,13 @@ impl Remote {
     }
 
     fn release(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.stop_dualsense();
+        self.release_inputs();
+    }
+
+    // Dismissing More releases ordinary input without unplugging the USB device.
+    fn release_inputs(&mut self) {
         self.pan.stop();
         self.cursor.cancel();
         if let Some(sid) = self.sid()

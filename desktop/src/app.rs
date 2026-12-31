@@ -19,9 +19,37 @@ use crate::{
     workspace::Workspace,
 };
 
+#[cfg(target_os = "macos")]
+gpui_kit::actions!(airhand, [Quit]);
+
+#[cfg(target_os = "macos")]
+pub fn init_quit_menu(cx: &mut App, on_quit: impl Fn(&mut App) + 'static) {
+    cx.on_action(move |_: &Quit, cx| on_quit(cx));
+    cx.bind_keys([gpui_kit::KeyBinding::new(
+        "cmd-q",
+        Quit,
+        Some("!RemoteInput"),
+    )]);
+    refresh_menus(cx);
+}
+
+#[cfg(target_os = "macos")]
+pub fn refresh_menus(cx: &mut App) {
+    cx.set_menus([gpui_kit::Menu::new("Airhand").items([
+        gpui_kit::MenuItem::action(ui::tr("退出 Airhand", "Quit Airhand"), Quit),
+    ])]);
+}
+
 pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut App) {
     let Startup { mode, instance } = start;
     crate::sessions::init(cx);
+    #[cfg(target_os = "macos")]
+    {
+        let quit_events = events.clone();
+        init_quit_menu(cx, move |_| {
+            let _ = quit_events.try_send(Event::Quit);
+        });
+    }
     #[cfg(windows)]
     crate::components::init(mode, events.clone(), cx);
     let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();

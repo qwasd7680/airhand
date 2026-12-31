@@ -1395,6 +1395,18 @@ impl Render for Remote {
         } else {
             root = root.bg(rgb(0x101420));
         }
+        let capture_quit = self.key_editor.recording()
+            || (self.keyboard.locked()
+                && self.sid().is_some()
+                && !self.view_only
+                && self.terminal.is_none()
+                && !self.annotation.active()
+                && !self.key_editor.editing()
+                && self.keyboard_ready()
+                && controls::focused(&self.focus, window));
+        if capture_quit {
+            root = root.key_context("RemoteInput");
+        }
         root.text_color(white())
             .text_size(px(14.))
             .track_focus(&self.focus)

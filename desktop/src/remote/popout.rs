@@ -832,14 +832,17 @@ impl Render for Popout {
                     this.cursor.hovered = *hovered;
                     this.refresh_cursor(w, cx);
                 }));
-        column()
+        let mut root = column()
             .relative()
             .size_full()
             .bg(rgb(0x101420))
             .text_color(white())
             .text_size(px(14.))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+            .track_focus(&self.focus);
+        if active && self.input.keyboard.locked() {
+            root = root.key_context("RemoteInput");
+        }
+        root.on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
                 if this.input.keyboard.consumed(&e.keystroke, true) {
                     cx.stop_propagation();
                     return;

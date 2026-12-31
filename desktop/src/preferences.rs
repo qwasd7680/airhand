@@ -55,6 +55,10 @@ impl Appearance {
             // The tray rebuilds localized menus on hub changes.
             shell.hub.send_modify(|_| {});
         }
+        #[cfg(target_os = "macos")]
+        if changed {
+            crate::app::refresh_menus(cx);
+        }
         apply_theme(self.theme, cx);
     }
 }

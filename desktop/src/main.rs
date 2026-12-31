@@ -125,6 +125,8 @@ fn failed_start(error: anyhow::Error) -> anyhow::Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            app::init_quit_menu(cx, |cx| cx.quit());
             ui::apply_theme(airhand_host::theme::Theme::System, cx);
             let options = ui::window("Airhand", 900., 540., cx);
             ui::open_glass(options, cx, move |_, cx| {

@@ -74,6 +74,9 @@ pub(super) struct Transfer {
     // A new submission gets a new UI id, but preserves the original token,
     // sources and destination even after either pane has navigated elsewhere.
     action: Option<Action>,
+    // A machine key can survive an agent restart or a Windows user switch.
+    // Lock even failed jobs against manual retry until this scope is confirmed.
+    awaiting_scope: Option<[u8; 16]>,
     reconnects: u8,
     verified: bool,
     limit: Option<u64>,
@@ -117,6 +120,7 @@ impl Transfer {
             count,
             dest,
             action: Some(action.clone()),
+            awaiting_scope: None,
             reconnects: 0,
             verified: false,
             limit: None,
@@ -136,7 +140,33 @@ impl Transfer {
         self.limit = None;
     }
 
+    fn cancel(&mut self) -> Option<Action> {
+        if self.state == State::Awaiting {
+            // No worker owns this job in the new connection yet.
+            self.state = State::Cancelled;
+            self.awaiting_scope = None;
+            return self.action.take();
+        }
+        self.state = State::Cancelling;
+        None
+    }
+
+    fn stop_resume(&mut self) {
+        self.awaiting_scope = None;
+        self.action = None;
+        self.state = State::Failed(
+            tr(
+                "无法确认原用户或续传记录，请核对两侧目录后重新选择。",
+                "Could not confirm the original account or transfer state. Check both folders and select the files again.",
+            )
+            .into(),
+        );
+    }
+
     fn retry(&mut self, next: &mut u64, verified: bool, submit: impl FnOnce(u64, Action) -> bool) {
+        if self.awaiting_scope.is_some() {
+            return;
+        }
         let Some(action @ (Action::Upload { .. } | Action::Download { .. })) = &self.action else {
             return;
         };
@@ -330,11 +360,9 @@ impl Transfer {
                         .iter_mut()
                         .find(|job| job.id == id && job.state.pending())
                     {
-                        if job.state == State::Awaiting {
-                            job.state = State::Cancelled;
-                            job.action = None;
+                        if let Some(action) = job.cancel() {
+                            this.client.discard(&action);
                         } else {
-                            job.state = State::Cancelling;
                             this.client.cancel(id);
                         }
                         this.refresh_destinations(cx);
@@ -344,6 +372,7 @@ impl Transfer {
                 .into_any_element()
         } else if matches!(self.state, State::Interrupted | State::Failed(_))
             && self.action.is_some()
+            && self.awaiting_scope.is_none()
         {
             let hint = tr("重试此任务", "Retry transfer");
             Button::new(("retry-job", id as usize))
@@ -394,21 +423,27 @@ impl Queue {
 
     pub(super) fn suspend(&mut self) {
         self.closed();
-        let verified = self.policy.take().is_some_and(|policy| policy.verified);
+        let scope = self
+            .policy
+            .take()
+            .filter(|p| p.verified)
+            .and_then(|p| p.resume_scope);
         for job in &mut self.rows {
+            // Never replace the original scope on a second disconnect while
+            // the first listing is still pending.
+            if job.action.is_none() || job.awaiting_scope.is_some() {
+                continue;
+            }
+            if scope.is_none() {
+                job.stop_resume();
+                continue;
+            }
+            job.awaiting_scope = scope;
             if job.state != State::Interrupted {
                 continue;
             }
             job.reset_rate();
-            job.state = if !verified {
-                State::Failed(
-                    tr(
-                        "无法确认断点，请检查目标目录后再重试。",
-                        "Resume unavailable. Check the destination before retrying.",
-                    )
-                    .into(),
-                )
-            } else if job.reconnects >= MAX_RECONNECTS {
+            job.state = if job.reconnects >= MAX_RECONNECTS {
                 State::Failed(
                     tr(
                         "已达到自动续传次数上限，可手动重试。",
@@ -422,23 +457,27 @@ impl Queue {
         }
     }
 
-    /// Only a new file session's first listing can release the saved queue.
-    /// If it cannot confirm support, never replay a possibly published write.
-    pub(super) fn restore(&mut self, next: &mut u64, mut submit: impl FnMut(u64, Action) -> bool) {
-        let verified = self.policy.is_some_and(|policy| policy.verified);
+    pub(super) fn restore(
+        &mut self,
+        listed: bool,
+        next: &mut u64,
+        mut submit: impl FnMut(u64, Action) -> bool,
+    ) {
+        // A missing directory can still carry a valid handshake. A failed
+        // request before negotiation tells us nothing about the next peer.
+        let verified = self.policy.filter(|p| p.verified);
+        if !listed && verified.is_none() {
+            return;
+        }
+        let scope = verified.and_then(|p| p.resume_scope);
         for job in &mut self.rows {
-            if job.state == State::Awaiting {
-                if verified {
-                    job.retry(next, verified, &mut submit);
-                } else {
-                    job.state = State::Failed(
-                        tr(
-                            "对方不支持续传，请检查目标目录后再重试。",
-                            "Host cannot resume. Check the destination before retrying.",
-                        )
-                        .into(),
-                    );
-                }
+            let Some(original) = job.awaiting_scope.take() else {
+                continue;
+            };
+            if scope != Some(original) {
+                job.stop_resume();
+            } else if job.state == State::Awaiting {
+                job.retry(next, true, &mut submit);
             }
         }
     }
@@ -453,12 +492,14 @@ impl Queue {
         let id = match &event {
             Event::Policy {
                 verified,
+                resume_scope,
                 direct,
                 relay_limit,
                 segment,
             } => {
                 self.policy = Some(TransferPolicy {
                     verified: *verified,
+                    resume_scope: *resume_scope,
                     direct: *direct,
                     relay_limit: *relay_limit,
                     segment: *segment,
@@ -545,7 +586,10 @@ impl Queue {
     }
 
     fn network_label(&self) -> String {
-        let Some(policy) = self.policy else {
+        let Some(policy) = self
+            .policy
+            .filter(|p| p.verified || !self.rows.iter().any(|job| job.awaiting_scope.is_some()))
+        else {
             return tr("正在确认传输能力…", "Checking transfer support…").into();
         };
         let route = route(policy);
@@ -564,11 +608,18 @@ impl Queue {
             .find(|job| matches!(job.state, State::Running))
             .and_then(|job| job.limit);
         let mode = tr("智能限速", "Adaptive rate");
-        if let Some(rate) = limit {
+        let mut label = if let Some(rate) = limit {
             format!("{route} · {mode} {}/s", size(rate))
         } else {
             format!("{route} · SHA-256 · {mode}")
+        };
+        if policy.resume_scope.is_none() {
+            label.push_str(tr(
+                " · 断线后不自动续传",
+                " · No auto-resume after disconnect",
+            ));
         }
+        label
     }
 
     pub(super) fn view(&self, w: &Window, cx: &Context<Manager>) -> Div {
@@ -688,16 +739,21 @@ mod tests {
             &Action::Upload {
                 dir: vec!["Documents".into()],
                 paths: vec![PathBuf::from("archive.zip")],
-                token: [id as u8; 16],
+                token: [id as u8; 16].into(),
             },
         )
         .unwrap()
     }
 
     fn policy(verified: bool) -> Event {
+        scoped_policy(verified, verified.then_some([42; 16]))
+    }
+
+    fn scoped_policy(verified: bool, resume_scope: Option<[u8; 16]>) -> Event {
         Event::Policy {
             direct: false,
             verified,
+            resume_scope,
             relay_limit: Some(512 << 20),
             segment: Some(50 << 20),
         }
@@ -774,7 +830,7 @@ mod tests {
             Transfer::new(
                 5,
                 &Action::Download {
-                    token: [5; 16],
+                    token: [5; 16].into(),
                     dir: vec!["Downloads".into()],
                     names: vec!["资料.txt".into()],
                     dest: "original".into(),
@@ -798,7 +854,7 @@ mod tests {
         assert!(matches!(q.rows[2].state, State::Failed(_)));
         q.update(policy(true));
         let mut next = 5;
-        q.restore(&mut next, |id, action| {
+        q.restore(true, &mut next, |id, action| {
             match action {
                 Action::Upload { dir, paths, token } => {
                     assert_eq!(id, 6);
@@ -823,7 +879,7 @@ mod tests {
             true
         });
         assert_eq!(next, 7);
-        q.restore(&mut next, |_, _| panic!("submitted twice"));
+        q.restore(true, &mut next, |_, _| panic!("submitted twice"));
         q.update(Event::Finished { id: 4, skipped: 0 });
         assert!(q.rows[3].state == State::Queued);
         q.update(Event::Started { id: 6 });
@@ -853,6 +909,93 @@ mod tests {
     }
 
     #[test]
+    fn changed_or_missing_scope_blocks_running_queued_and_manual_retries() {
+        let a = Some([1; 16]);
+        let b = Some([2; 16]);
+        for (before, after) in [(a, b), (a, None), (None, b), (None, None)] {
+            let mut q = Queue::default();
+            q.update(scoped_policy(true, before));
+            for id in 1..=3 {
+                q.push(upload(id));
+            }
+            q.update(Event::Started { id: 1 });
+            q.update(Event::Failed {
+                id: 3,
+                reason: "denied".into(),
+            });
+            q.suspend();
+            let mut next = 3;
+            q.rows[2].retry(&mut next, true, |_, _| panic!("unconfirmed account"));
+            q.update(scoped_policy(true, after));
+            q.restore(true, &mut next, |_, _| panic!("cross-account replay"));
+            for job in &mut q.rows {
+                assert!(matches!(job.state, State::Failed(_)));
+                assert!(job.action.is_none());
+                job.retry(&mut next, true, |_, _| panic!("cross-account manual retry"));
+            }
+            assert_eq!(next, 3);
+        }
+    }
+
+    #[test]
+    fn failed_listing_waits_for_negotiation_and_preserves_original_scope() {
+        for same_account in [true, false] {
+            let mut q = Queue::default();
+            q.update(policy(true));
+            q.push(upload(1));
+            q.suspend();
+            let mut next = 1;
+            let checking = q.network_label();
+            q.update(policy(false)); // Initial policy before the first response.
+            q.restore(false, &mut next, |_, _| panic!("no handshake"));
+            assert_eq!(q.network_label(), checking);
+            assert!(q.rows[0].state == State::Awaiting);
+            assert_eq!(q.rows[0].reconnects, 0);
+            q.suspend();
+            let scope = if same_account { [42; 16] } else { [7; 16] };
+            q.update(scoped_policy(true, Some(scope)));
+            // A confirmed peer can return a directory error, e.g. if the
+            // last browsed folder disappeared while disconnected.
+            q.restore(false, &mut next, |_, _| {
+                assert!(same_account);
+                true
+            });
+            if same_account {
+                assert!(q.rows[0].state == State::Queued);
+                assert_eq!(q.rows[0].reconnects, 1);
+            } else {
+                assert!(matches!(q.rows[0].state, State::Failed(_)));
+                assert!(q.rows[0].action.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_while_awaiting_returns_the_original_action_for_cleanup() {
+        let mut q = Queue::default();
+        q.update(policy(true));
+        let action = Action::Download {
+            dir: vec!["Downloads".into()],
+            names: vec!["large.zip".into()],
+            dest: "original".into(),
+            token: [5; 16].into(),
+        };
+        q.push(Transfer::new(1, &action).unwrap());
+        q.update(Event::Started { id: 1 });
+        q.suspend();
+        let Some(Action::Download { dest, token, .. }) = q.rows[0].cancel() else {
+            panic!("missing cleanup action")
+        };
+        assert_eq!(dest, PathBuf::from("original"));
+        assert_eq!(token, [5; 16]);
+        q.update(policy(true));
+        q.restore(true, &mut 1, |_, _| panic!("cancelled transfer"));
+        assert!(q.rows[0].state == State::Cancelled);
+        assert!(q.rows[0].action.is_none());
+        assert!(!q.busy());
+    }
+
+    #[test]
     fn auto_resume_requires_both_grants_and_stops_at_the_budget() {
         for (old, new) in [(true, false), (false, true)] {
             let mut q = Queue::default();
@@ -860,7 +1003,7 @@ mod tests {
             q.update(policy(old));
             q.suspend();
             q.update(policy(new));
-            q.restore(&mut 1, |_, _| panic!("legacy peer"));
+            q.restore(true, &mut 1, |_, _| panic!("legacy peer"));
             assert!(matches!(q.rows[0].state, State::Failed(_)));
         }
         let mut q = Queue::default();
@@ -870,12 +1013,12 @@ mod tests {
         for _ in 0..MAX_RECONNECTS {
             q.suspend();
             q.update(policy(true));
-            q.restore(&mut next, |_, _| true);
+            q.restore(true, &mut next, |_, _| true);
             assert!(q.rows[0].state == State::Queued);
         }
         q.suspend();
         q.update(policy(true));
-        q.restore(&mut next, |_, _| panic!("unbounded retry"));
+        q.restore(true, &mut next, |_, _| panic!("unbounded retry"));
         assert!(matches!(q.rows[0].state, State::Failed(_)));
         q.rows[0].retry(
             &mut next,
@@ -890,6 +1033,7 @@ mod tests {
     fn display_distinguishes_batch_limit_from_segment_size_and_direct_routes() {
         let mut p = TransferPolicy {
             verified: true,
+            resume_scope: Some([42; 16]),
             direct: false,
             relay_limit: Some(512 << 20),
             segment: Some(50 << 20),

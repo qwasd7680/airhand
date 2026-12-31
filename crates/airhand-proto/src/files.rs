@@ -306,6 +306,10 @@ pub struct TransferFeatures {
     /// when it does not advertise a separate aggregate batch limit.
     #[cbor(n(3), default, skip_if = "crate::session::is_false")]
     pub auto_segment: bool,
+    /// Opaque lifetime of the receiver's account and receipt cache.
+    /// Only peers with a scope can request a strict resume or scoped discard.
+    #[n(4)]
+    pub resume_scope: Option<[u8; 16]>,
 }
 
 /// Paths are single components relative to the host's published roots. Only
@@ -362,6 +366,9 @@ pub enum ManagerMsg {
         clip: u32,
         #[n(3)]
         token: Option<[u8; 16]>,
+        /// Only a retry that may already have published data sets this.
+        #[n(4)]
+        resume: Option<[u8; 16]>,
     },
     #[n(5)]
     Cancel {
@@ -419,6 +426,16 @@ pub enum ManagerMsg {
     Suspend {
         #[n(0)]
         id: u32,
+    },
+    /// Abandon an idle upload from a previous connection to the same account.
+    #[n(13)]
+    Discard {
+        #[n(0)]
+        dir: Vec<String>,
+        #[n(1)]
+        token: [u8; 16],
+        #[n(2)]
+        scope: [u8; 16],
     },
 }
 
@@ -547,8 +564,10 @@ mod tests {
         };
         let decoded: TransferFeatures = minicbor::decode(&minicbor::to_vec(&old).unwrap()).unwrap();
         assert!(!decoded.auto_segment);
+        assert_eq!(decoded.resume_scope, None);
         let updated = TransferFeatures {
             auto_segment: true,
+            resume_scope: Some([5; 16]),
             ..decoded
         };
         let back: Previous = minicbor::decode(&minicbor::to_vec(updated).unwrap()).unwrap();
@@ -574,6 +593,7 @@ mod tests {
             dir: dir.clone(),
             clip: 2,
             token,
+            resume: token.map(|_| [5; 16]),
         };
         let decoded: FileMsg = minicbor::decode(&minicbor::to_vec(&old).unwrap()).unwrap();
         assert_eq!(decoded, FileMsg::Manager(upload(None), None));
@@ -584,6 +604,7 @@ mod tests {
                 stream: Some(50 << 20),
                 batch: Some(2 << 30),
                 auto_segment: true,
+                resume_scope: Some([5; 16]),
             }),
         );
         let decoded: OldFile = minicbor::decode(&minicbor::to_vec(modern).unwrap()).unwrap();
@@ -600,6 +621,14 @@ mod tests {
             target: None,
         };
         let msgs = [
+            FileMsg::Manager(
+                ManagerMsg::Discard {
+                    dir: vec!["Downloads".into()],
+                    token: [3; 16],
+                    scope: [5; 16],
+                },
+                None,
+            ),
             FileMsg::Hash {
                 req: 7,
                 clip: 3,

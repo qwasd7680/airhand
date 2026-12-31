@@ -29,9 +29,9 @@ async fn a_reconnect_reopens_the_same_partial_and_only_publishes_verified_bytes(
     let items = [item("first", 2), item("文档", 6)];
     let second = &items[1];
     let digest = Sha256::digest(b"abcdef").into();
-    let retry = || Attempt::begin(key.clone(), &items, &|_| {});
-    let attempt = retry().unwrap();
-    assert_eq!(file_error(&retry().err().unwrap()), FileError::Busy);
+    let begin = |required| Attempt::begin(key.clone(), &items, required, &|_| {});
+    let attempt = begin(false).unwrap();
+    assert_eq!(file_error(&begin(true).err().unwrap()), FileError::Busy);
     attempt.published(Receipt {
         processed: 1,
         saved: 1,
@@ -51,7 +51,7 @@ async fn a_reconnect_reopens_the_same_partial_and_only_publishes_verified_bytes(
     drop(f);
     attempt.finish(true);
 
-    let attempt = retry().unwrap();
+    let attempt = begin(true).unwrap();
     assert_eq!(attempt.receipt().processed, 1);
     assert_eq!(attempt.receipt().bytes, 2);
     let mut f = attempt.open(&second.path, second, &target).unwrap();
@@ -75,11 +75,82 @@ async fn a_reconnect_reopens_the_same_partial_and_only_publishes_verified_bytes(
         ..Default::default()
     });
     attempt.finish(true);
-    let repeated = retry().unwrap();
+    let repeated = begin(true).unwrap();
     assert_eq!((repeated.receipt().saved, repeated.receipt().bytes), (2, 8));
     repeated.finish(false);
     assert_eq!(fs::read(&target).unwrap(), b"abcdef");
     assert_eq!(dest.read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn retries_require_a_live_checkpoint_even_before_the_first_byte() {
+    let out = tempdir().unwrap();
+    let key = key(out.path(), 10);
+    let items = [item("first", 3)];
+    let begin = |required| Attempt::begin(key.clone(), &items, required, &|_| {});
+    let missing = || assert_eq!(file_error(&begin(true).err().unwrap()), FileError::Expired);
+    missing();
+    // A transport failure while waiting for a listing or hash is resumable.
+    begin(false).unwrap().finish(true);
+    let attempt = begin(true).unwrap();
+    attempt.published(Receipt {
+        processed: 1,
+        saved: 1,
+        bytes: 3,
+        ..Default::default()
+    });
+    attempt.finish(true);
+    // A repeated initial request must still reuse a known receipt.
+    let repeated = begin(false).unwrap();
+    assert_eq!(repeated.receipt().processed, 1);
+    repeated.finish(true);
+    // Eviction and process restart both lose the in-memory receipt.
+    CACHE.lock().unwrap().remove(&key);
+    missing();
+    missing();
+    assert!(!CACHE.lock().unwrap().contains_key(&key));
+}
+
+#[test]
+fn a_recursive_listing_is_frozen_before_open_and_reset_after_publish() {
+    let out = tempdir().unwrap();
+    let key = key(out.path(), 11);
+    let folder = |name: &str| FileEntry {
+        kind: FileKind::Dir,
+        ..item(name, 0)
+    };
+    let items = [folder("first"), folder("second")];
+    let nested = |name: &str| FileEntry {
+        path: vec!["sub".into(), name.into()],
+        ..item(name, 5)
+    };
+    let tree = [folder("sub"), nested("original")];
+    let first = Attempt::begin(key.clone(), &items, false, &|_| {}).unwrap();
+    first.check_tree(&tree).unwrap();
+    first.finish(true);
+    let resumed = Attempt::begin(key, &items, true, &|_| {}).unwrap();
+    let changed = |entries: &[FileEntry]| {
+        let err = resumed.check_tree(entries).unwrap_err();
+        assert_eq!(file_error(&err), FileError::Changed);
+    };
+    changed(&tree[..1]);
+    changed(&[folder("sub"), nested("original"), nested("extra")]);
+    changed(&[folder("sub"), nested("renamed")]);
+    let mut modified = tree.clone();
+    modified[1].size += 1;
+    changed(&modified);
+    let mut modified = tree.clone();
+    modified[1].mtime = None;
+    changed(&modified);
+    resumed.check_tree(&tree).unwrap();
+    resumed.published(Receipt {
+        processed: 1,
+        saved: 1,
+        ..Default::default()
+    });
+    resumed.check_tree(&[]).unwrap();
+    changed(&tree);
+    resumed.finish(false);
 }
 
 #[tokio::test]
@@ -89,8 +160,7 @@ async fn corruption_and_source_substitution_are_not_published() {
     let key = key(dest, 2);
     let items = [item("test", 3)];
     let entry = &items[0];
-    let retry = || Attempt::begin(key.clone(), &items, &|_| {});
-    let attempt = retry().unwrap();
+    let attempt = Attempt::begin(key, &items, false, &|_| {}).unwrap();
     let path = dest.join("target");
     let mut f = attempt.open(&entry.path, entry, &path).unwrap();
     let hash = Sha256::digest(b"abc").into();
@@ -118,8 +188,8 @@ fn permanent_failure_discards_bad_bytes_but_keeps_committed_roots() {
     let dest = out.path();
     let key = key(dest, 9);
     let items = [item("saved", 4), item("failed", 3)];
-    let original = || Attempt::begin(key.clone(), &items, &|_| {}).unwrap();
-    let attempt = original();
+    let original = |required| Attempt::begin(key.clone(), &items, required, &|_| {}).unwrap();
+    let attempt = original(false);
     fs::write(dest.join("saved"), b"keep").unwrap();
     attempt.published(Receipt {
         processed: 1,
@@ -137,12 +207,12 @@ fn permanent_failure_discards_bad_bytes_but_keeps_committed_roots() {
     assert_eq!(dest.read_dir().unwrap().count(), 1);
     for _ in 0..2 {
         let changed = [item("saved", 7), item("failed", 3)];
-        let err = Attempt::begin(key.clone(), &changed, &|_| {})
+        let err = Attempt::begin(key.clone(), &changed, true, &|_| {})
             .err()
             .unwrap();
         assert_eq!(file_error(&err), FileError::Changed);
     }
-    let retry = original();
+    let retry = original(true);
     assert_eq!(retry.receipt().processed, 1);
     assert_eq!(retry.receipt().bytes, 4);
     assert!(retry.state.borrow().parts.is_empty());
@@ -157,7 +227,7 @@ fn expired_partials_are_cleaned_only_in_the_active_destination() {
     let items = [item("zero", 0)];
     let entry = &items[0];
     let first = key(dest, 3);
-    let attempt = Attempt::begin(first, &items, &|_| {}).unwrap();
+    let attempt = Attempt::begin(first, &items, false, &|_| {}).unwrap();
     drop(
         attempt
             .open(&entry.path, entry, &dest.join("unused"))
@@ -176,13 +246,14 @@ fn expired_partials_are_cleaned_only_in_the_active_destination() {
         .touched -= TTL;
 
     let other = tempdir().unwrap();
-    Attempt::begin(key(other.path(), 3), &items, &|_| {})
+    Attempt::begin(key(other.path(), 3), &items, false, &|_| {})
         .unwrap()
         .finish(false);
     assert_eq!(dir.read_dir().unwrap().count(), 2);
-    Attempt::begin(key(dest, 4), &items, &|_| {})
-        .unwrap()
-        .finish(false);
+    let error = Attempt::begin(key(dest, 3), &items, true, &|_| {})
+        .err()
+        .unwrap();
+    assert_eq!(file_error(&error), FileError::Expired);
     assert_eq!(dir.read_dir().unwrap().count(), 1);
     assert_eq!(fs::read(dir.join("user-file")).unwrap(), b"keep");
 }
@@ -193,8 +264,8 @@ fn a_replaced_partial_is_never_appended_or_deleted() {
     let dest = out.path();
     let items = [item("file", 8)];
     let entry = &items[0];
-    let retry = || Attempt::begin(key(dest, 5), &items, &|_| {}).unwrap();
-    let attempt = retry();
+    let begin = |required| Attempt::begin(key(dest, 5), &items, required, &|_| {}).unwrap();
+    let attempt = begin(false);
     let target = dest.join("reserved");
     drop(attempt.open(&entry.path, entry, &target).unwrap());
     let part = attempt.state.borrow().parts[&fingerprint(&entry.path, entry)]
@@ -206,7 +277,7 @@ fn a_replaced_partial_is_never_appended_or_deleted() {
     fs::write(&victim, b"private").unwrap();
     fs::remove_file(&part).unwrap();
     fs::hard_link(&victim, &part).unwrap();
-    let attempt = retry();
+    let attempt = begin(true);
     assert!(attempt.open(&entry.path, entry, &target).is_err());
     attempt.finish(false);
     assert_eq!(fs::read(&part).unwrap(), b"private");
@@ -219,7 +290,7 @@ fn explicit_cancellation_only_discards_an_idle_matching_partial() {
     let dest = out.path();
     let items = [item("file", 3)];
     let entry = &items[0];
-    let attempt = Attempt::begin(key(dest, 6), &items, &|_| {}).unwrap();
+    let attempt = Attempt::begin(key(dest, 6), &items, false, &|_| {}).unwrap();
     drop(
         attempt
             .open(&entry.path, entry, &dest.join("reserved"))
@@ -240,7 +311,7 @@ fn startup_reclaims_only_registered_orphans_after_the_worker_exits() {
     let dest = out.path();
     let items = [item("large", 3)];
     let entry = &items[0];
-    let attempt = Attempt::begin(key(dest, 8), &items, &|_| {}).unwrap();
+    let attempt = Attempt::begin(key(dest, 8), &items, false, &|_| {}).unwrap();
     drop(
         attempt
             .open(&entry.path, entry, &dest.join("unused"))

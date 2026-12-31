@@ -109,6 +109,7 @@ fn managers(pair: &Pair, batch: Option<u64>, verified: bool) -> (FileChannel, Fi
             stream: files.0.limit,
             batch,
             auto_segment: true,
+            resume_scope: Some([1; 16]),
         }));
     }
     (pair.giver.manager().unwrap(), pair.taker.manager().unwrap())
@@ -125,6 +126,26 @@ async fn manager_offer(channel: &mut FileChannel) -> RemoteOffer {
             return offer;
         }
     }
+}
+
+#[tokio::test]
+async fn resumed_upload_rejects_new_children_before_announcing_them() {
+    let tmp = Temp::new("manifest");
+    let dir = tmp.0.join("root");
+    let nested = dir.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("original"), b"old").unwrap();
+    let pair = pair(None).await;
+    let (sender, mut receiver) = managers(&pair, None, true);
+    let manifest = std::sync::OnceLock::new();
+    let send = || sender.offer_checked(std::slice::from_ref(&dir), &manifest, || true);
+    let first = send().unwrap();
+    let original = manager_offer(&mut receiver).await;
+    drop(first);
+    std::fs::write(nested.join("added"), b"new").unwrap();
+    assert!(matches!(send(), Err(FileError::Changed)));
+    // No replacement offer was published.
+    assert!(original.is_current());
 }
 
 #[tokio::test]
@@ -190,6 +211,7 @@ async fn manager_limits_are_frozen_and_legacy_peers_keep_their_wire_layout() {
         stream: Some(1000),
         batch: None,
         auto_segment: false,
+        resume_scope: None,
     };
     pair.giver.enable_manager();
     pair.giver.negotiate(Some(features));

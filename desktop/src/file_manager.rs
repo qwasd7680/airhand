@@ -200,6 +200,15 @@ fn describe(error: FileError) -> String {
     .into()
 }
 
+// The host may report a failed save before the next progress sample. In
+// that case the sender still has the precise reason its file stream ended.
+fn upload_error(remote: FileError, state: Option<SendState>) -> FileError {
+    match (remote, state) {
+        (FileError::Io, Some(SendState::Failed(cause))) => cause,
+        _ => remote,
+    }
+}
+
 impl Job<'_> {
     fn run(mut self, action: Action, active: impl Fn() -> bool) -> Result<Event, String> {
         use Action::*;
@@ -391,7 +400,8 @@ impl Job<'_> {
                     skipped,
                 } if n == id => {
                     if let Some(e) = error {
-                        return Err(describe(e));
+                        let state = upload.as_ref().map(|grant| grant.progress().state);
+                        return Err(describe(upload_error(e, state)));
                     }
                     if matches!(action, List { .. } | Download { .. }) {
                         return Err(describe(FileError::Invalid));
@@ -485,6 +495,14 @@ pub fn local_rename(dir: &Path, name: &str, new_name: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_io_failure_keeps_the_upload_limit_reason() {
+        let failed = Some(SendState::Failed(FileError::TooLarge));
+        assert_eq!(upload_error(FileError::Io, failed), FileError::TooLarge);
+        assert_eq!(upload_error(FileError::Denied, failed), FileError::Denied);
+        assert_eq!(upload_error(FileError::Io, None), FileError::Io);
+    }
 
     #[test]
     fn listing_and_edits_stay_inside_the_selected_folder() {

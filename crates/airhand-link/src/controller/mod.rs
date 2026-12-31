@@ -123,7 +123,7 @@ use tracing::{debug, info, warn};
 
 use crate::net::{self, LinkConfig, Reconnect, Report};
 use crate::{Problem, ServerState};
-pub use clipboard::{CLIPBOARD_POLL, Clip, ClipboardMode, ClipboardSync};
+pub use clipboard::{CLIPBOARD_POLL, Clip, ClipboardMode, ClipboardSync, FileSendPermit};
 pub use clock::CaptureClockSync;
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};

@@ -2019,11 +2019,38 @@ async fn controller_service_gets_audio_over_datagrams() {
 /// 控制端刚公告了文件时，之后的输入等被控端放好了才发；一次粘贴超过中转的上限时读不了，控制端的界面知道为什么
 #[tokio::test]
 async fn clipboard_files_cross_the_relay_both_ways() {
-    use airhand_link::controller::Command;
-    use airhand_link::files::{LocalFs, RemoteFile};
+    check_file_round_trip(false).await;
+}
+
+#[tokio::test]
+async fn desktop_files_cross_the_relay_both_ways() {
+    check_file_round_trip(true).await;
+}
+
+async fn check_file_round_trip(desktop: bool) {
+    use airhand_link::controller::{Clip, ClipboardSync, Command};
+    use airhand_link::files::{LocalFs, RemoteFile, RemoteOffer, SendState};
     use airhand_proto::files::{FileError, FileKind};
     use airhand_proto::session::InputEvent;
     struct Ui(mpsc::UnboundedSender<SessionEvent>);
+    // Signal the same test observer from the desktop adapter, without ever
+    // reading or writing the clipboard on the machine running the test.
+    impl ClipboardSync for Ui {
+        fn reset(&mut self) {}
+        fn poll(&mut self) -> Option<Clip> {
+            None
+        }
+        fn apply(&self, _: String) {}
+        fn apply_files(&self, offer: RemoteOffer) {
+            self.0
+                .send(SessionEvent::ClipboardFiles {
+                    clip: offer.clip(),
+                    items: offer.items().to_vec(),
+                })
+                .unwrap();
+            offer.ready();
+        }
+    }
     impl SessionUi for Ui {
         fn packet(&self, _: Vec<u8>) -> Result<(), UiClosed> {
             Ok(())
@@ -2073,13 +2100,16 @@ async fn clipboard_files_cross_the_relay_both_ways() {
     let code = id.code.to_string();
     let connecting = async {
         loop {
+            let clipboard = if desktop {
+                ClipboardMode::Local {
+                    clipboard: Box::new(Ui(ui.0.clone())),
+                    enabled: true,
+                }
+            } else {
+                ClipboardMode::Events
+            };
             let r = svc
-                .connect(
-                    &code,
-                    ConnectOptions::default(),
-                    ui.clone(),
-                    ClipboardMode::Events,
-                )
+                .connect(&code, ConnectOptions::default(), ui.clone(), clipboard)
                 .await;
             match r {
                 Err(Problem::NotConnected) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -2126,6 +2156,7 @@ async fn clipboard_files_cross_the_relay_both_ways() {
     assert_eq!(items.len(), 1);
     assert_eq!((items[0].name(), items[0].kind), ("folder", FileKind::Dir));
     let offer = svc.remote_files(sid, clip).unwrap();
+    assert_eq!(svc.incoming_files(sid), desktop.then(|| offer.clone()));
     let tree = offer.list(&["folder".to_string()], true).await.unwrap();
     let files: Vec<_> = tree.iter().filter(|e| e.kind == FileKind::File).collect();
     assert_eq!(files.len(), 2);
@@ -2139,8 +2170,25 @@ async fn clipboard_files_cross_the_relay_both_ways() {
     }
 
     // 控制端复制了一个文件：被控端的平台收到公告；它放好之前，控制端的输入扣着
-    svc.offer_files(sid, Arc::new(LocalFs::new(&[dir.join("note.txt")])))
-        .unwrap();
+    let paths = [dir.join("note.txt")];
+    let send = if desktop {
+        let stale = svc.begin_file_send(sid).unwrap();
+        let sync = |enabled| {
+            svc.command(Command::ClipboardSync { sid, enabled })
+                .unwrap()
+        };
+        sync(false);
+        assert!(svc.begin_file_send(sid).is_none());
+        assert!(svc.incoming_files(sid).is_none());
+        sync(true);
+        assert!(matches!(stale.send(&paths), Err(FileError::Expired)));
+        Some(svc.begin_file_send(sid).unwrap().send(&paths).unwrap())
+    } else {
+        assert!(svc.begin_file_send(sid).is_none());
+        svc.offer_files(sid, Arc::new(LocalFs::new(&paths)))
+            .unwrap();
+        None
+    };
     svc.command(Command::Input {
         sid,
         events: vec![InputEvent::Text { text: "v".into() }],
@@ -2167,7 +2215,14 @@ async fn clipboard_files_cross_the_relay_both_ways() {
     ));
     let item = offer.items()[0].clone();
     let mut f = offer.open(item.path.clone(), item.size, item.mtime);
+    if let Some(send) = &send {
+        assert_eq!(send.progress().state, SendState::Waiting);
+    }
     assert_eq!(read_all(&mut f).await.unwrap(), b"from the controller");
+    if let Some(send) = send {
+        assert_eq!(send.progress().bytes, item.size);
+        assert_eq!(send.progress().state, SendState::Sent);
+    }
 
     // 只有中转、一次粘贴超过了上限：取不到，控制端的界面知道为什么
     std::fs::write(dir.join("huge.bin"), vec![1u8; 500_000]).unwrap();

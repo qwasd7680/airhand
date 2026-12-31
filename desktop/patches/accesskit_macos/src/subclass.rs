@@ -189,13 +189,14 @@ fn subclass_of(prev_class: &'static AnyClass) -> &'static AnyClass {
 pub struct SubclassingAdapter {
     view: Id<NSView>,
     associated: Id<AssociatedObject>,
+    pending_install: bool,
 }
 
 impl SubclassingAdapter {
     /// Create an adapter that dynamically subclasses the specified view.
-    /// This must be done before the view is shown or focused for
-    /// the first time, and before anything observes the view with
-    /// key-value observing.
+    /// Install before the view is shown when possible. If AppKit already
+    /// observes it, native accessibility stays in place until a focus or
+    /// tree update sees that the original class is available again.
     ///
     /// The action handler will always be called on the main thread.
     ///
@@ -228,24 +229,14 @@ impl SubclassingAdapter {
         // A previous adapter may have left its subclass on the view,
         // if key-value observing had subclassed it in turn.
         let installed = installed_subclass(unsafe { &*view });
-        if installed.is_none() {
-            // Key-value observing crashes when it adds or removes an observer
-            // while our subclass sits on top of its own.
-            let reported_class: &AnyClass = unsafe { msg_send![view, class] };
-            let actual_class = runtime_class(unsafe { &*view });
-            if !std::ptr::eq(reported_class, actual_class) {
-                panic!(
-                    "view {view:?} is already observed with key-value observing (its class {} reports itself as {}); create the subclassing adapter before anything observes the view",
-                    actual_class.name(),
-                    reported_class.name()
-                );
-            }
-        }
+        // GPUI can show a window before calling for_window. KVO's -class
+        // reports the original class even while its runtime subclass is live.
+        // Never put a new AccessKit subclass on top of that observer.
+        let prev_class = match installed {
+            Some((original, _)) => original,
+            None => unsafe { msg_send![view, class] },
+        };
         let adapter = unsafe { Adapter::new(view as *mut c_void, false, action_handler) };
-        let (prev_class, subclass) = installed.unwrap_or_else(|| {
-            let prev_class = runtime_class(unsafe { &*view });
-            (prev_class, subclass_of(prev_class))
-        });
         let associated = AssociatedObject::new(adapter, activation_handler, prev_class);
         unsafe {
             objc_setAssociatedObject(
@@ -255,16 +246,33 @@ impl SubclassingAdapter {
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC,
             )
         };
-        // SAFETY: Changing the view's class is only safe because
-        // the subclass doesn't add any instance variables;
-        // it uses an associated object instead.
-        if installed.is_none() {
-            unsafe { object_setClass(view as *mut _, (subclass as *const AnyClass).cast()) };
-        }
-        Self {
+        let mut adapter = Self {
             view: retained_view,
             associated,
+            pending_install: installed.is_none(),
+        };
+        adapter.install_if_ready();
+        adapter
+    }
+
+    fn install_if_ready(&mut self) {
+        if !self.pending_install {
+            return;
         }
+        let original = self.associated.ivars().prev_class;
+        if !std::ptr::eq(runtime_class(&self.view), original) {
+            return;
+        }
+        let subclass = subclass_of(original);
+        // SAFETY: The main thread owns the view. Its class is still the
+        // original one and our subclass stores all state out of line.
+        unsafe {
+            object_setClass(
+                Id::as_ptr(&self.view).cast_mut().cast(),
+                (subclass as *const AnyClass).cast(),
+            )
+        };
+        self.pending_install = false;
     }
 
     /// Create an adapter that dynamically subclasses the content view
@@ -302,6 +310,7 @@ impl SubclassingAdapter {
         &mut self,
         update_factory: impl FnOnce() -> TreeUpdate,
     ) -> Option<QueuedEvents> {
+        self.install_if_ready();
         let mut state = self.associated.ivars().state.borrow_mut();
         state.adapter.update_if_active(update_factory)
     }
@@ -311,6 +320,7 @@ impl SubclassingAdapter {
     /// If a [`QueuedEvents`] instance is returned, the caller must call
     /// [`QueuedEvents::raise`] on it.
     pub fn update_view_focus_state(&mut self, is_focused: bool) -> Option<QueuedEvents> {
+        self.install_if_ready();
         let mut state = self.associated.ivars().state.borrow_mut();
         state.adapter.update_view_focus_state(is_focused)
     }
@@ -328,6 +338,9 @@ impl Drop for SubclassingAdapter {
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC,
             )
         };
+        if self.pending_install {
+            return;
+        }
         // Key-value observing may have subclassed our subclass in turn
         // (AppKit observes the first responder), and resetting the class
         // would then break those observers. Our subclass is harmless

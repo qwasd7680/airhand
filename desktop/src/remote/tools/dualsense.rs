@@ -88,7 +88,11 @@ impl Remote {
     }
 
     fn start_dualsense(&mut self, sid: u32, microphone: bool, w: &Window, cx: &mut Context<Self>) {
-        if self.sid() != Some(sid) || !self.can_game(w) || !self.tools.dualsense.available {
+        if self.sid() != Some(sid)
+            || !self.can_capture_input(w)
+            || self.tools.gamepad_offer != Some(Offer::Ready)
+            || !self.tools.dualsense.available
+        {
             return;
         }
         self.tools.gamepads = None;
@@ -182,7 +186,20 @@ impl Remote {
 
 #[cfg(test)]
 mod tests {
-    use super::{DualSense, Tools};
+    use super::{Device, DualSense, Offer, Tools};
+
+    #[test]
+    fn native_grant_invalidates_queued_gamepad_actions() {
+        let mut tools = Tools {
+            gamepad_offer: Some(Offer::Ready),
+            xbox_one_available: true,
+            ..Tools::default()
+        };
+        let start = tools.action(Device::Gamepad, false, None).unwrap();
+        tools.dualsense.begin(false);
+        assert!(tools.action(Device::Gamepad, false, None).is_none());
+        assert!(!start.current(&tools, None));
+    }
 
     #[test]
     fn native_usb_keeps_polling_without_pinning_more() {

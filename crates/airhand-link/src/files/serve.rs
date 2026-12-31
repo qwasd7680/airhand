@@ -49,8 +49,8 @@ pub(super) struct Local {
     pacer: Option<Arc<Mutex<pacing::Pacer>>>,
 }
 
-/// Both sides use the negotiated range size even while a direct path is
-/// available. A path change cannot make them disagree about a stream's EOF.
+/// A normal request keeps its negotiated EOF even if the route changes.
+/// An explicitly direct request instead runs to EOF and may never use relay.
 pub(super) fn range_end(inner: &Inner, offset: u64, size: u64) -> u64 {
     match inner.segment_limit() {
         Some(n) if n > 0 => offset.saturating_add(n).min(size),
@@ -135,6 +135,7 @@ pub(super) struct Request {
     pub size: u64,
     pub mtime: Option<u64>,
     pub until: u64,
+    pub direct: bool,
 }
 
 pub(super) fn offer(
@@ -550,7 +551,7 @@ pub(super) fn fetch(inner: &Arc<Inner>, req: Request) {
             }
         }
         let offer = find(inner, req.clip, &req.path, FileKind::File)?;
-        if req.offset > req.size {
+        if req.offset > req.size || (req.direct && !inner.stream_extensions()) {
             return Err(FileError::Invalid);
         }
         let (credit, credit_rx) = watch::channel(req.until);
@@ -838,12 +839,19 @@ async fn send_file(
         let active = transport.as_ref().ok_or(Stop::Cancelled)?;
         (active.paths.clone(), active.keys.sealer(req.fetch))
     };
-    let end = range_end(inner, req.offset, req.size);
+    let end = if req.direct {
+        req.size
+    } else {
+        range_end(inner, req.offset, req.size)
+    };
     let segmented = inner.segment_limit().is_some();
     // The broker's byte budget on each stream and the host's whole-offer
     // budget are independent. Neither a seek nor a retry resets the latter.
     let conn = match paths.direct().filter(|conn| conn.close_reason().is_none()) {
         Some(direct) => direct,
+        // A direct request may exceed the stream cap. The reader will
+        // request a fresh bounded range at its last consumed offset.
+        None if req.direct => return Err(Stop::Broken),
         None => {
             if !paths.is_lan() {
                 if inner

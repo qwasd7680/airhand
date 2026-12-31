@@ -371,6 +371,7 @@ impl RemoteOffer {
             pos: 0,
             active: None,
             retries: 0,
+            failed_direct: None,
         }
     }
 }
@@ -388,11 +389,15 @@ pub struct RemoteFile {
     pos: u64,
     active: Option<Active>,
     retries: u8,
+    // The peer can lose its direct route before we detect the change.
+    // Avoid trying that same connection again at every relay boundary.
+    failed_direct: Option<usize>,
 }
 
 /// 正在取的一次
 struct Active {
     fetch: u32,
+    direct: Option<usize>,
     /// Exclusive end of this fetch. The next range gets a fresh stream and id.
     end: u64,
     rx: mpsc::Receiver<Delivery>,
@@ -479,6 +484,9 @@ impl RemoteFile {
                 Some(Delivery::End) | None => FileError::Closed,
                 Some(Delivery::Error(e)) => e,
             };
+            if error == FileError::Closed && a.direct.is_some() {
+                self.failed_direct = a.direct;
+            }
             self.cancel();
             // 连接出了问题（直连断了）、对方忙：从这里再取
             let retry = matches!(error, FileError::Closed | FileError::Busy)
@@ -515,7 +523,25 @@ impl RemoteFile {
             return Err(FileError::Closed);
         }
         let (tx, rx) = mpsc::channel((WINDOW as usize).div_ceil(airhand_proto::files::CHUNK) + 4);
-        let end = super::serve::range_end(&self.inner, self.pos, self.size);
+        let relay_end = super::serve::range_end(&self.inner, self.pos, self.size);
+        let direct = if relay_end < self.size && self.inner.stream_extensions() {
+            self.inner
+                .transport
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|t| t.paths.direct())
+                .filter(|c| c.close_reason().is_none())
+                .map(|c| c.stable_id())
+                .filter(|id| Some(*id) != self.failed_direct)
+        } else {
+            None
+        };
+        let end = if direct.is_some() {
+            self.size
+        } else {
+            relay_end
+        };
         let until = self.pos.saturating_add(WINDOW).min(end);
         let fetch = {
             let mut r = self.inner.remote.lock().unwrap();
@@ -551,9 +577,11 @@ impl RemoteFile {
             size: self.size,
             mtime: self.mtime,
             until,
+            direct: direct.is_some(),
         });
         self.active = Some(Active {
             fetch,
+            direct,
             end,
             rx,
             at: self.pos,

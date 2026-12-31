@@ -237,6 +237,10 @@ pub enum FileMsg {
         mtime: Option<u64>,
         #[n(6)]
         until: u64,
+        /// Negotiated file manager only. Fetch to EOF on a live direct
+        /// connection, or fail this request so the reader can retry by range.
+        #[cbor(n(7), default, skip_if = "crate::session::is_false")]
+        direct: bool,
     },
     /// 取的一方：取用 `fetch` 可以发到 `until` 了（只往后推）
     #[n(5)]
@@ -290,6 +294,14 @@ pub enum FileMsg {
     Rate(#[n(0)] Option<u64>),
     #[n(12)]
     StopHash(#[n(0)] u64),
+    /// Source bytes hashed so far. Only increasing values extend the wait.
+    #[n(13)]
+    HashProgress {
+        #[n(0)]
+        req: u64,
+        #[n(1)]
+        bytes: u64,
+    },
 }
 
 /// Appended to the existing bulk envelope so older peers can still decode
@@ -310,6 +322,9 @@ pub struct TransferFeatures {
     /// Only peers with a scope can request a strict resume or scoped discard.
     #[n(4)]
     pub resume_scope: Option<[u8; 16]>,
+    /// Supports direct-only fetches to EOF and monotonic hash progress.
+    #[cbor(n(5), default, skip_if = "crate::session::is_false")]
+    pub stream_extensions: bool,
 }
 
 /// Paths are single components relative to the host's published roots. Only
@@ -450,6 +465,7 @@ impl FileMsg {
             | FileMsg::StopHash(_) => SessionLane::Bulk,
             FileMsg::Ready { .. }
             | FileMsg::Digest { .. }
+            | FileMsg::HashProgress { .. }
             | FileMsg::Rate(_)
             | FileMsg::List { .. }
             | FileMsg::Fetch { .. }
@@ -565,9 +581,11 @@ mod tests {
         let decoded: TransferFeatures = minicbor::decode(&minicbor::to_vec(&old).unwrap()).unwrap();
         assert!(!decoded.auto_segment);
         assert_eq!(decoded.resume_scope, None);
+        assert!(!decoded.stream_extensions);
         let updated = TransferFeatures {
             auto_segment: true,
             resume_scope: Some([5; 16]),
+            stream_extensions: true,
             ..decoded
         };
         let back: Previous = minicbor::decode(&minicbor::to_vec(updated).unwrap()).unwrap();
@@ -605,6 +623,7 @@ mod tests {
                 batch: Some(2 << 30),
                 auto_segment: true,
                 resume_scope: Some([5; 16]),
+                stream_extensions: true,
             }),
         );
         let decoded: OldFile = minicbor::decode(&minicbor::to_vec(modern).unwrap()).unwrap();
@@ -647,6 +666,7 @@ mod tests {
                 error: Some(FileError::Integrity),
             },
             FileMsg::StopHash(9),
+            FileMsg::HashProgress { req: 7, bytes: 5 },
             FileMsg::Rate(Some(1 << 20)),
             FileMsg::Manager(
                 ManagerMsg::Checking {
@@ -683,6 +703,7 @@ mod tests {
                 size: 10,
                 mtime: None,
                 until: WINDOW,
+                direct: true,
             },
             FileMsg::Credit {
                 fetch: 9,

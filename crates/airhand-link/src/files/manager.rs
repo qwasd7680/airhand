@@ -109,6 +109,7 @@ pub enum ManagerEvent {
 struct Negotiated {
     limits: Limits,
     peer_scope: Option<[u8; 16]>,
+    stream_extensions: bool,
 }
 
 pub(super) struct Inbox {
@@ -168,6 +169,7 @@ impl Files {
                     batch,
                     auto_segment: true,
                     resume_scope: None,
+                    stream_extensions: true,
                 },
                 local_scope: OnceLock::new(),
                 negotiated: OnceLock::new(),
@@ -204,6 +206,7 @@ impl Files {
                 Some(Negotiated {
                     limits: Limits::agree(inbox.features, peer)?,
                     peer_scope: peer.resume_scope,
+                    stream_extensions: inbox.features.stream_extensions && peer.stream_extensions,
                 })
             });
         }
@@ -274,6 +277,10 @@ impl Inner {
 
     fn limits(&self) -> Option<Limits> {
         Some(self.negotiated()?.limits)
+    }
+
+    pub(super) fn stream_extensions(&self) -> bool {
+        self.negotiated().is_some_and(|n| n.stream_extensions)
     }
 
     pub(super) fn verified(&self) -> bool {
@@ -400,6 +407,7 @@ mod tests {
             batch,
             auto_segment: true,
             resume_scope: Some([1; 16]),
+            stream_extensions: true,
         };
         for (a, b, segment, batch) in [
             (features(None, None), features(None, None), None, None),

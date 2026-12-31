@@ -248,6 +248,7 @@ impl Files {
             FileMsg::Digest { req, value, error } => {
                 digest::received(&self.0, req, value, error);
             }
+            FileMsg::HashProgress { req, bytes } => digest::progress(&self.0, req, bytes),
             FileMsg::Rate(rate) => self.0.receive_rate(rate),
             FileMsg::StopHash(req) => digest::stop(&self.0, req),
             FileMsg::Offer { clip, items, png } => {
@@ -291,6 +292,7 @@ impl Files {
                 size,
                 mtime,
                 until,
+                direct,
             } => serve::fetch(
                 &self.0,
                 serve::Request {
@@ -301,6 +303,7 @@ impl Files {
                     size,
                     mtime,
                     until,
+                    direct,
                 },
             ),
             FileMsg::Credit { fetch, until } => serve::credit(&self.0, fetch, until),

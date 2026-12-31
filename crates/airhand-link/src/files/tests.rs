@@ -110,6 +110,7 @@ fn managers(pair: &Pair, batch: Option<u64>, verified: bool) -> (FileChannel, Fi
             batch,
             auto_segment: true,
             resume_scope: Some([1; 16]),
+            stream_extensions: true,
         }));
     }
     (pair.giver.manager().unwrap(), pair.taker.manager().unwrap())
@@ -126,6 +127,24 @@ async fn manager_offer(channel: &mut FileChannel) -> RemoteOffer {
             return offer;
         }
     }
+}
+
+fn file_paths(files: &Files) -> Paths {
+    files
+        .0
+        .transport
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone()
+}
+
+async fn attach_direct(files: &Files, connection: &quinn::Connection) -> OwnedTask<()> {
+    let paths = file_paths(files);
+    let stream = connection.open_uni().await.unwrap();
+    OwnedTask(tokio::spawn(paths.attach(connection.clone(), stream)))
 }
 
 #[tokio::test]
@@ -212,6 +231,7 @@ async fn manager_limits_are_frozen_and_legacy_peers_keep_their_wire_layout() {
         batch: None,
         auto_segment: false,
         resume_scope: None,
+        stream_extensions: false,
     };
     pair.giver.enable_manager();
     pair.giver.negotiate(Some(features));
@@ -236,6 +256,116 @@ async fn manager_limits_are_frozen_and_legacy_peers_keep_their_wire_layout() {
 }
 
 #[tokio::test]
+async fn only_extended_direct_peers_fetch_past_the_relay_boundary() {
+    let tmp = Temp::new("direct-ranges");
+    let path = tmp.0.join("data");
+    let bytes = content(2_007, 31);
+    std::fs::write(&path, &bytes).unwrap();
+    for extended in [true, false] {
+        let pair = pair(Some(1_000)).await;
+        for files in [&pair.giver, &pair.taker] {
+            files.enable_manager_with_limit(Some(2_000));
+            files.negotiate(Some(TransferFeatures {
+                version: 1,
+                stream: Some(1_000),
+                batch: Some(2_000),
+                auto_segment: true,
+                resume_scope: Some([1; 16]),
+                stream_extensions: extended,
+            }));
+        }
+        let sender = pair.giver.manager().unwrap();
+        let mut receiver = pair.taker.manager().unwrap();
+        let (a, b) = &pair._conns;
+        let _send = attach_direct(&pair.giver, a).await;
+        let _recv = attach_direct(&pair.taker, b).await;
+        let _grant = sender.offer(std::slice::from_ref(&path), || true).unwrap();
+        let offer = manager_offer(&mut receiver).await;
+        let mut file = offer.open(p(&["data"]), bytes.len() as u64, None);
+        assert_eq!(read_all(&mut file).await.unwrap(), bytes);
+        let expected = if extended {
+            vec![(1, 0, 2_007)]
+        } else {
+            vec![(1, 0, 1_000), (2, 1_000, 2_000), (3, 2_000, 2_007)]
+        };
+        assert_eq!(*pair.fetches.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn stale_direct_request_restarts_at_the_same_offset_and_obeys_relay_limits() {
+    let tmp = Temp::new("direct-stale");
+    let path = tmp.0.join("data");
+    let bytes = content(2_084, 31);
+    std::fs::write(&path, &bytes).unwrap();
+    for batch in [None, Some(2_000)] {
+        let pair = pair(Some(1_000)).await;
+        let (sender, mut receiver) = managers(&pair, batch, true);
+        // Only the receiver still believes a direct connection is usable.
+        let b = &pair._conns.1;
+        let _recv = attach_direct(&pair.taker, b).await;
+        let grant = sender.offer(std::slice::from_ref(&path), || true).unwrap();
+        let offer = manager_offer(&mut receiver).await;
+        let mut file = offer.open(p(&["data"]), bytes.len() as u64, None);
+        file.seek(77);
+        let result = read_all(&mut file).await;
+        let requests = pair.fetches.lock().unwrap();
+        assert_eq!(requests[..2], [(1, 77, 2_084), (2, 77, 1_077)]);
+        if batch.is_some() {
+            assert_eq!(result, Err(FileError::TooLarge));
+            assert_eq!(grant.progress().bytes, 0);
+        } else {
+            assert_eq!(result.unwrap(), bytes[77..]);
+            assert_eq!(requests[2..], [(3, 1_077, 2_077), (4, 2_077, 2_084)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn broken_direct_stream_resumes_by_relay_ranges_after_consumed_bytes() {
+    let tmp = Temp::new("direct-break");
+    let path = tmp.0.join("data");
+    let bytes = content(2 * WINDOW as usize + 17, 31);
+    std::fs::write(&path, &bytes).unwrap();
+    let cap = WINDOW / 4;
+    let pair = pair(Some(cap)).await;
+    let (sender, mut receiver) = managers(&pair, None, true);
+    let (a, b) = crate::tests::quic_pair().await;
+    let _send = attach_direct(&pair.giver, &a).await;
+    let _recv = attach_direct(&pair.taker, &b).await;
+    let inbox = crate::lanes::Inbox::new();
+    let _direct = OwnedTask(tokio::spawn(crate::lanes::accept_direct(
+        b.clone(),
+        pair.taker.0.session_id,
+        inbox.feed.clone(),
+        None,
+    )));
+    let _files = OwnedTask(tokio::spawn(fetch::accept(
+        pair.taker.0.clone(),
+        inbox.files,
+    )));
+    let grant = sender.offer(&[path], || true).unwrap();
+    let offer = manager_offer(&mut receiver).await;
+    let mut file = offer.open(p(&["data"]), bytes.len() as u64, None);
+    let mut first = [0; 1_000];
+    assert_eq!(file.read(&mut first).await.unwrap(), first.len());
+    assert_eq!(first, &bytes[..first.len()]);
+    // The initial credit cannot cover the whole file. Break the real QUIC
+    // stream with data in flight, leaving the primary connection intact.
+    b.close(0u32.into(), b"direct path lost");
+    a.close(0u32.into(), b"direct path lost");
+    let rest = read_all(&mut file).await.unwrap();
+    assert!(rest == bytes[first.len()..]);
+    assert_eq!(grant.progress().bytes, bytes.len() as u64);
+    let requests = pair.fetches.lock().unwrap();
+    assert_eq!(requests[0], (1, 0, WINDOW));
+    assert!((first.len() as u64..=WINDOW).contains(&requests[1].1));
+    for &(_, offset, until) in &requests[1..] {
+        assert_eq!(until, (offset + cap).min(bytes.len() as u64));
+    }
+}
+
+#[tokio::test]
 async fn auto_segments_match_after_falling_back_from_direct_to_relay() {
     let tmp = Temp::new("auto-fallback");
     let path = tmp.0.join("data");
@@ -243,16 +373,7 @@ async fn auto_segments_match_after_falling_back_from_direct_to_relay() {
     std::fs::write(&path, &bytes).unwrap();
     let pair = pair(Some(1000)).await;
     let (sender, mut receiver) = managers(&pair, None, true);
-    let paths = pair
-        .giver
-        .0
-        .transport
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .paths
-        .clone();
+    let paths = file_paths(&pair.giver);
     let connection = pair._conns.0.clone();
     let _mirror = paths.attach(connection.clone(), connection.open_uni().await.unwrap());
     assert!(sender.policy().direct);
@@ -338,16 +459,7 @@ async fn manager_rechecks_the_relay_budget_after_a_direct_path_disconnects() {
     std::fs::write(&path, &payload).unwrap();
     let pair = pair(Some(1_000)).await;
     let (sender, mut receiver) = managers(&pair, Some(2_000), true);
-    let paths = pair
-        .giver
-        .0
-        .transport
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .paths
-        .clone();
+    let paths = file_paths(&pair.giver);
     // The real loopback QUIC connection can occupy either path slot.
     let connection = pair._conns.0.clone();
     let _mirror = paths.attach(connection.clone(), connection.open_uni().await.unwrap());
@@ -812,6 +924,7 @@ async fn changed_missing_and_replayed_requests_fail() {
         size: 100,
         mtime: None,
         until: WINDOW,
+        direct: false,
     };
     spy.handle(fetch(5));
     spy.handle(FileMsg::Cancel { fetch: 5 });

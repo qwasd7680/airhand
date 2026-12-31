@@ -8,13 +8,52 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 type Answer = Result<[u8; 32], FileError>;
+const HASH_IDLE: Duration = Duration::from_secs(1800);
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+enum Update {
+    Reading(u64),
+    Finished(Answer),
+}
+
+struct Pending {
+    size: u64,
+    tx: watch::Sender<Update>,
+}
+
+impl Pending {
+    fn progress(&self, bytes: u64) {
+        self.tx.send_if_modified(|update| {
+            if matches!(update, Update::Reading(previous) if *previous < bytes && bytes <= self.size)
+            {
+                *update = Update::Reading(bytes);
+                return true;
+            }
+            false
+        });
+    }
+}
+
+async fn wait_for_digest(mut rx: watch::Receiver<Update>) -> Answer {
+    loop {
+        tokio::time::timeout(HASH_IDLE, rx.changed())
+            .await
+            .map_err(|_| FileError::Closed)?
+            .map_err(|_| FileError::Closed)?;
+        if let Update::Finished(result) = *rx.borrow_and_update() {
+            return result;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Hashes {
-    pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     running: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
 
@@ -41,7 +80,7 @@ impl RemoteOffer {
         }
         let inner = &self.inner;
         let hashes = &inner.manager.get().ok_or(FileError::Invalid)?.hashes;
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = watch::channel(Update::Reading(0));
         let req = rand::random::<u64>();
         {
             let mut pending = hashes.pending.lock().unwrap();
@@ -51,7 +90,7 @@ impl RemoteOffer {
             if inner.is_closed() {
                 return Err(FileError::Closed);
             }
-            pending.insert(req, tx);
+            pending.insert(req, Pending { size, tx });
         }
         let _guard = Request(inner, hashes, req);
         inner.send(FileMsg::Hash {
@@ -61,25 +100,31 @@ impl RemoteOffer {
             size,
             mtime,
         });
-        let result = tokio::time::timeout(Duration::from_secs(1800), rx)
-            .await
-            .map_err(|_| FileError::Closed)?
-            .map_err(|_| FileError::Closed)?;
+        let result = wait_for_digest(rx).await;
         if !self.is_current() {
             return Err(FileError::Expired);
         }
         result
     }
 }
+pub(super) fn progress(inner: &Inner, req: u64, bytes: u64) {
+    if inner.stream_extensions()
+        && let Some(inbox) = inner.manager.get()
+        && let Some(pending) = inbox.hashes.pending.lock().unwrap().get(&req)
+    {
+        pending.progress(bytes);
+    }
+}
 pub(super) fn received(inner: &Inner, req: u64, value: Option<[u8; 32]>, error: Option<FileError>) {
     if let Some(inbox) = inner.manager.get()
-        && let Some(tx) = inbox.hashes.pending.lock().unwrap().remove(&req)
+        && let Some(pending) = inbox.hashes.pending.lock().unwrap().remove(&req)
     {
-        let _ = tx.send(match (value, error) {
+        let result = match (value, error) {
             (Some(hash), None) => Ok(hash),
             (None, Some(e)) => Err(e),
             _ => Err(FileError::Invalid),
-        });
+        };
+        pending.tx.send_replace(Update::Finished(result));
     }
 }
 pub(super) fn stop(inner: &Inner, req: u64) {
@@ -118,7 +163,7 @@ pub(super) fn answer(
     }
     let owner = inner.clone();
     inner.rt.spawn(async move {
-        let result = hash(&owner, clip, path, size, mtime, stop.clone()).await;
+        let result = hash(&owner, req, clip, path, size, mtime, stop.clone()).await;
         if let Some(inbox) = owner.manager.get() {
             inbox.hashes.running.lock().unwrap().remove(&req);
         }
@@ -133,6 +178,7 @@ pub(super) fn answer(
 }
 async fn hash(
     inner: &Arc<Inner>,
+    req: u64,
     clip: u32,
     path: Vec<String>,
     size: u64,
@@ -146,6 +192,7 @@ async fn hash(
     {
         return Err(FileError::TooLarge);
     }
+    let reporter = inner.stream_extensions().then(|| inner.clone());
     tokio::task::spawn_blocking(move || {
         let serve::Source::Local(provider) = &offer.source else {
             return Err(FileError::Denied);
@@ -164,6 +211,7 @@ async fn hash(
         let mut digest = Sha256::new();
         let mut buf = vec![0; CHUNK];
         let mut left = size;
+        let mut last_report = Instant::now();
         while left > 0 {
             if stop.load(Ordering::Acquire) || *offer.revoked.borrow() {
                 return Err(FileError::Expired);
@@ -175,6 +223,18 @@ async fn hash(
             }
             digest.update(&buf[..n]);
             left -= n as u64;
+            if let Some(inner) = &reporter
+                && left > 0
+                && last_report.elapsed() >= REPORT_INTERVAL
+            {
+                // A congested control queue can skip a sample. Only actual
+                // reads, never an independent timer, extend the peer's wait.
+                let _ = inner.peer.send(FileMsg::HashProgress {
+                    req,
+                    bytes: size - left,
+                });
+                last_report = Instant::now();
+            }
         }
         drop(reader);
         // Refuse a file that changed during hashing.
@@ -183,4 +243,41 @@ async fn hash(
     })
     .await
     .map_err(|_| FileError::Io)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn hashing_can_outlive_the_timeout_while_reading() {
+        let (tx, rx) = watch::channel(Update::Reading(0));
+        let pending = Pending { size: 3, tx };
+        let task = tokio::spawn(wait_for_digest(rx));
+        tokio::task::yield_now().await;
+        for bytes in 1..=2 {
+            tokio::time::advance(HASH_IDLE - Duration::from_secs(10)).await;
+            pending.progress(bytes);
+            tokio::task::yield_now().await;
+        }
+        pending.tx.send_replace(Update::Finished(Ok([7; 32])));
+        drop(pending);
+        assert_eq!(task.await.unwrap(), Ok([7; 32]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_or_invalid_hash_progress_does_not_extend_the_wait() {
+        let (tx, rx) = watch::channel(Update::Reading(0));
+        let pending = Pending { size: 3, tx };
+        let task = tokio::spawn(wait_for_digest(rx));
+        pending.progress(2);
+        tokio::task::yield_now().await;
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(HASH_IDLE / 2).await;
+        for bytes in [2, 1, 4] {
+            pending.progress(bytes);
+        }
+        assert_eq!(task.await.unwrap(), Err(FileError::Closed));
+        assert!(start.elapsed() < HASH_IDLE + Duration::from_secs(1));
+    }
 }

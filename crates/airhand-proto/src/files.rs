@@ -258,13 +258,117 @@ pub enum FileMsg {
         #[n(1)]
         error: FileError,
     },
+    /// Only in a negotiated Files session. Ordered with Offer on the bulk lane.
+    #[n(8)]
+    Manager(#[n(0)] ManagerMsg),
+}
+
+/// Paths are single components relative to the host's published roots. Only
+/// List accepts an empty directory to enumerate those roots. Upload and
+/// Download use normal encrypted file streams. Done acknowledges publication,
+/// not just the last write to the transport.
+#[derive(Encode, Decode, Debug, Clone, PartialEq, Eq)]
+pub enum ManagerMsg {
+    #[n(0)]
+    List {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        dir: Vec<String>,
+        #[n(2)]
+        cursor: u32,
+    },
+    #[n(1)]
+    Create {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        dir: Vec<String>,
+        #[n(2)]
+        name: String,
+    },
+    #[n(2)]
+    Rename {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        dir: Vec<String>,
+        #[n(2)]
+        name: String,
+        #[n(3)]
+        new_name: String,
+    },
+    #[n(3)]
+    Download {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        dir: Vec<String>,
+        #[n(2)]
+        names: Vec<String>,
+    },
+    #[n(4)]
+    Upload {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        dir: Vec<String>,
+        #[n(2)]
+        clip: u32,
+    },
+    #[n(5)]
+    Cancel {
+        #[n(0)]
+        id: u32,
+    },
+    #[n(6)]
+    Finish {
+        #[n(0)]
+        id: u32,
+    },
+    #[n(7)]
+    Listing {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        entries: Vec<FileEntry>,
+        #[n(2)]
+        next: Option<u32>,
+    },
+    #[n(8)]
+    Offered {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        clip: u32,
+    },
+    #[n(9)]
+    Progress {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        done: u64,
+        #[n(2)]
+        total: Option<u64>,
+    },
+    #[n(10)]
+    Done {
+        #[n(0)]
+        id: u32,
+        #[n(1)]
+        error: Option<FileError>,
+        #[n(2)]
+        skipped: u32,
+    },
 }
 
 impl FileMsg {
     /// 走哪条通道：公告、列表可能很大，走大块通道；别的都很小
     pub fn lane(&self) -> SessionLane {
         match self {
-            FileMsg::Offer { .. } | FileMsg::Listing { .. } => SessionLane::Bulk,
+            FileMsg::Offer { .. } | FileMsg::Listing { .. } | FileMsg::Manager(_) => {
+                SessionLane::Bulk
+            }
             FileMsg::Ready { .. }
             | FileMsg::List { .. }
             | FileMsg::Fetch { .. }

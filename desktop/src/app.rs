@@ -116,6 +116,8 @@ pub fn run(start: Startup, events: Sender<Event>, rx: Receiver<Event>, cx: &mut 
             let shutdown = Shell::get(cx).map(|shell| shell.shutdown());
             tray.borrow_mut().take();
             instance.take();
+            #[cfg(windows)]
+            airhand_clipboard::clipfiles::receive::shutdown();
             if !mode.isolated {
                 #[cfg(target_os = "macos")]
                 if let Err(e) = airhand_clipboard::clipfiles::macos::shutdown() {

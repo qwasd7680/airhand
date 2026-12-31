@@ -18,6 +18,8 @@
 mod fetch;
 mod image;
 mod local;
+mod manager;
+mod send;
 mod serve;
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -36,6 +38,9 @@ use crate::tasks::OwnedTask;
 pub use airhand_proto::files::{MAX_FETCHES, MAX_SERVING, WINDOW};
 pub use fetch::{RemoteFile, RemoteOffer};
 pub use local::LocalFs;
+pub use manager::{FileChannel, ManagerEvent};
+pub(crate) use send::Selection;
+pub use send::{FileSend, SendProgress, SendState};
 
 /// 把文件消息发给对方。被控端经它的 `Outbox`，控制端经命令队列（控制通道）和大块通道
 pub trait Peer: Send + Sync + 'static {
@@ -110,6 +115,7 @@ pub(crate) struct Inner {
     notices: Mutex<Option<mpsc::UnboundedSender<FileNotice>>>,
     closed: watch::Sender<bool>,
     blocked: AtomicU8,
+    manager: std::sync::OnceLock<manager::Inbox>,
 }
 
 impl Files {
@@ -137,6 +143,7 @@ impl Files {
             notices: Mutex::default(),
             closed: watch::Sender::new(false),
             blocked: AtomicU8::new(0),
+            manager: Default::default(),
         });
         // The session owner can be aborted before its normal teardown path
         // (including before the first poll). The receiver owns that lifetime.
@@ -165,7 +172,7 @@ impl Files {
     /// 本机剪贴板里有了这些文件：公告给对方（之前的公告作废，正在取的照样给完）。返回公告的编号；
     /// 一项都没有时不公告（`None`）
     pub fn offer(&self, provider: Arc<dyn Provider>) -> Option<u32> {
-        serve::offer(&self.0, serve::Source::Local(provider), false)
+        serve::offer(&self.0, serve::Source::Local(provider), false, None)
     }
 
     /// On a desktop window switch revoke all published local files and
@@ -185,13 +192,13 @@ impl Files {
         if !copy.can_forward_to(&self.0) {
             return None;
         }
-        serve::offer(&self.0, serve::Source::Forward(copy), false)
+        serve::offer(&self.0, serve::Source::Forward(copy), false, None)
     }
 
     /// 复制的是图片本身。与普通文件走相同的加密、流控和中转限额，但不用临时文件。
     pub fn offer_image(&self, png: bytes::Bytes) -> Option<u32> {
         let image = image::Png::new(png)?;
-        serve::offer(&self.0, serve::Source::Local(Arc::new(image)), true)
+        serve::offer(&self.0, serve::Source::Local(Arc::new(image)), true, None)
     }
 
     /// 本机剪贴板换成了别的（文字、清空了）：之前的公告不再是最新的（正在取的照样给完）
@@ -214,6 +221,7 @@ impl Files {
 
     /// 对方的剪贴板换成了文字：它之前的公告不再是最新的（[`RemoteOffer::is_current`]；正在读的照样读完）
     pub fn remote_cleared(&self) {
+        serve::supersede_pending(&self.0);
         fetch::cleared(&self.0);
     }
 
@@ -223,8 +231,19 @@ impl Files {
             return None;
         }
         match msg {
+            FileMsg::Manager(msg) => {
+                self.deliver(ManagerEvent::Message(msg));
+            }
             FileMsg::Offer { clip, items, png } => {
-                return Some(fetch::offered(&self.0, clip, items, png));
+                let offer = fetch::offered(&self.0, clip, items, png);
+                if self.0.manager.get().is_some() {
+                    self.deliver(ManagerEvent::Offer(offer));
+                    return None;
+                }
+                if !offer.items().is_empty() {
+                    serve::supersede_pending(&self.0);
+                }
+                return Some(offer);
             }
             FileMsg::Ready { clip } => {
                 self.0.pending.send_if_modified(|p| {
@@ -309,6 +328,9 @@ impl Files {
             return;
         }
         self.0.transport.lock().unwrap().take();
+        if let Some(inbox) = self.0.manager.get() {
+            inbox.close();
+        }
         self.reset();
         self.0.peer.close();
     }

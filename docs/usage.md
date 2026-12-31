@@ -352,7 +352,7 @@ Uninstall the app in the system: the settings, saved devices and this phone's co
 
 ## Controller
 
-In the native desktop app, enter the other device’s six-digit control code under **Quick connect**, select **Control** and click **Connect** or press Enter. For an existing device, select it under **My devices**. Other actions include **View only**, [Extend display](#wireless-second-display), [Remote app](#remote-app) and [Terminal](#remote-terminal). Each session opens in its own window. Closing the session window disconnects that session, not sessions on other devices. A [detached terminal](#remote-terminal) can keep running.
+In the native desktop app, enter the other device’s six-digit control code under **Quick connect**, select **Control** and click **Connect** or press Enter. For an existing device, select it under **My devices**. Other actions include **View only**, [Files](#file-manager), [Extend display](#wireless-second-display), [Remote app](#remote-app) and [Terminal](#remote-terminal). Each session opens in its own window. Closing the session window disconnects that session, not sessions on other devices. A [detached terminal](#remote-terminal) can keep running.
 
 To view multiple monitors on one device, use the [display controls](#multiple-displays) in its session window.
 
@@ -538,9 +538,28 @@ With clipboard sync on, take a screenshot **to the clipboard** or use **Copy ima
 
 Images are sent as lossless PNGs (up to 32 MiB encoded, 16,384 pixels per side and 64 MiB of RGBA pixels). The relay's file limit also applies when there is no direct connection. For larger images, save and copy the file instead. The web console and phones receive `clipboard.png` as a file rather than syncing a bitmap.
 
+### File manager
+
+Use a Windows or macOS desktop build with file manager support on both computers. Choose **Files** in **Quick connect** or **My devices**. From a desktop session, choose **Files → Open file manager**. Pair when prompted. The file window uses a separate connection without desktop video, audio or clipboard sync.
+
+1. Browse the local computer on the left and the remote computer on the right. Double-click a folder to open it or use the up arrow to go back. Open a shared folder before transferring anything. The list of shared folders itself is read-only.
+2. Open the source and destination folders. Select one or more items and choose **Upload** or **Download**. You can also drag between panes or drop files from Explorer or Finder into the right pane. Each queued transfer keeps the destination selected at submission.
+3. Use the folder-plus button to create a folder or select one item and use the pencil to rename it. Renames never replace existing items. Transfers give conflicting names a numbered suffix.
+4. The queue runs in order and shows progress, speed, estimated time remaining and a cancel button. Cancelling removes the unfinished item and preserves completed top-level items. After a disconnect, refresh and check both folders before retrying. Pending writes do not replay automatically.
+
+**Host permissions**. Under **Share this device → Access & privacy**, turn off **Allow file manager** (on by default) to end file sessions and block new ones. Clipboard transfers have a separate switch. **Allow viewing only** also blocks file sessions. The Windows service uses the signed-in user's permissions. macOS may ask for access to individual folders.
+
+Remote browsing is limited to accessible Desktop, Downloads, Documents, Pictures, Music, Movies and Videos directories in the signed-in user’s home. Hidden items, links and redirected folders may be unavailable. The relay limit applies per batch (50 MiB by default). Direct transfers are exempt from that limit.
+
 ### Copying and pasting files
 
 New native desktop control windows **default to clipboard sync on**. Toggle it directly in **More → Sync clipboard**. Once control is granted and the picture is live, new copies of text, images and files sync both ways, including copies made in other apps. Switching to a different Airhand window, entering **View only** or disconnecting stops sync. Returning to an interactive session uses that window's switch setting; turning it off keeps it off even on reconnect.
+
+**Toolbar → Files** is available when both computers run Windows or macOS. Click the two-way arrow in a live desktop control session with clipboard sync enabled.
+
+- **Send**. Click **Choose files…** or **Choose folders…** to select one or more local items. On a Windows host, press Ctrl+V in the destination folder in File Explorer. On a Mac host, choose **Receive files to…** from the remote Airhand menu bar and select a folder. File contents start moving when the host reads them.
+- **Receive**. Copy files or folders on the remote computer, open **Files**, check the selection and click **Save files to…**. Choose a local folder. Each top-level item appears once complete. Name conflicts get a numbered suffix. Cancelling removes unfinished items and keeps completed ones.
+- **Progress and cancellation**. Close the panel to work in the remote desktop and reopen it to check progress, speed and estimated time remaining or to cancel the transfer. Send progress measures bytes sent. Check the remote computer to confirm it saved the files. Empty files and folders have no bytes to track. You can stop sharing them after checking the destination. Avoid copying anything else, switching Airhand windows or turning off clipboard sync during a transfer.
 
 **Paste once**: click the remote text field, then choose **More → Paste once**. It types only the text from your local clipboard, not images or files. It works with sync off and does not change the sync setting.
 

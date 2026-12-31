@@ -18,6 +18,9 @@ mod menu;
 use devices::{Device, Offer};
 pub(super) use menu::{button, caption, command, divider, grid, link, section_label, setting};
 
+#[cfg(any(windows, target_os = "macos"))]
+mod files;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GameInput {
     Pads,
@@ -61,6 +64,8 @@ impl SessionCopy {
 
 #[derive(Default)]
 pub(super) struct Tools {
+    #[cfg(any(windows, target_os = "macos"))]
+    files: files::Transfers,
     #[cfg(target_os = "macos")]
     receiving: bool,
     // Only the authenticated host advertises these. Never infer support
@@ -553,6 +558,10 @@ impl Remote {
     }
 
     pub(super) fn leave_clipboard(&mut self, from: WindowId, cx: &mut Context<Self>) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.tools.files = Default::default();
+        }
         if !self.syncing() {
             return;
         }
@@ -597,11 +606,17 @@ impl Remote {
     }
 
     fn disable_clipboard(&mut self) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.tools.files = Default::default();
+        }
         #[cfg(target_os = "macos")]
         {
             self.tools.receiving = false;
         }
-        if let Some(c) = &self.connection {
+        if self.launch.mode != ConnectionMode::Files
+            && let Some(c) = &self.connection
+        {
             c.sync_clipboard(false);
         }
     }

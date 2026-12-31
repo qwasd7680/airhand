@@ -33,6 +33,8 @@ mod display;
 mod drag;
 mod keymap;
 mod layout;
+#[cfg(any(windows, target_os = "macos"))]
+mod manager;
 mod mouse;
 mod notices;
 mod outputs;
@@ -95,6 +97,8 @@ pub struct Remote {
     tiles: Tiles,
     pan: pan::Pan,
     terminal: Option<Terminal>,
+    #[cfg(any(windows, target_os = "macos"))]
+    manager: Option<Entity<manager::Manager>>,
     terminal_name: Option<Entity<InputState>>,
     keyboard: Keyboard,
     cursor: cursor::Cursor,
@@ -225,6 +229,8 @@ impl Remote {
             annotation: Default::default(),
             display: Default::default(),
             terminal: (launch.mode == ConnectionMode::Terminal).then(Terminal::new),
+            #[cfg(any(windows, target_os = "macos"))]
+            manager: None,
             terminal_name: None,
             access: Default::default(),
             view_only: launch.mode == ConnectionMode::Watch,
@@ -307,6 +313,12 @@ impl Remote {
     }
 
     fn close_media(&mut self, window: &mut Window) {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            // A reconnected channel has its own queue and grants. Never
+            // replay a file write or rename from the old session.
+            self.manager = None;
+        }
         self.stop_annotation();
         self.annotation = Default::default();
         self.display = Default::default();
@@ -344,7 +356,12 @@ impl Remote {
         self.close_media(window);
         self.phase = Phase::Connecting;
         self.waiting = false;
-        self.notice = None;
+        self.notice = (automatic && self.launch.mode == ConnectionMode::Files).then(|| {
+            tr(
+                "文件连接曾中断。未完成的操作不会自动重试，请核对两侧目录后重新选择。",
+                "The file session was interrupted. Check both folders before retrying unfinished operations.",
+            ).into()
+        });
         self.host_notices = Default::default();
         self.performance = Default::default();
         self.settings = self.launch.options(None).settings;
@@ -361,7 +378,7 @@ impl Remote {
         cx.notify();
         let (media, inbox) = Media::channel(1024);
         self.media = Arc::downgrade(&media);
-        if self.terminal.is_none()
+        if self.launch.mode.has_video()
             && self.launch.mode != ConnectionMode::Application
             && !self.start_stream(0, None, window)
         {
@@ -408,8 +425,11 @@ impl Remote {
                     }
                 }
             };
-            let live = result.is_ok();
-            if this.update_in(cx, |view, window, cx| view.connected(result, window, cx)).is_err() || !live {
+            let live = this.update_in(cx, |view, window, cx| {
+                view.connected(result, window, cx);
+                view.connection.is_some()
+            });
+            if !matches!(live, Ok(true)) {
                 return;
             }
             loop {
@@ -446,6 +466,15 @@ impl Remote {
         };
         let info = &connection.info;
         let sid = info.sid;
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.launch.mode == ConnectionMode::Files {
+            let Some(channel) = self.controller.service.file_manager(sid) else {
+                self.close_media(window);
+                self.phase = Phase::Failed(Problem::NoSession);
+                return;
+            };
+            self.manager = Some(cx.new(|cx| manager::Manager::new(channel, window, cx)));
+        }
         let target = &mut self.launch.device;
         let save = self.workspace.update(cx, |state, cx| {
             let (device, session) = (target.clone(), info.clone());
@@ -484,11 +513,16 @@ impl Remote {
         } else {
             appearance
         };
-        window.set_background_appearance(appearance);
+        if self.launch.mode != ConnectionMode::Files {
+            window.set_background_appearance(appearance);
+        }
         self.phase = Phase::Live;
         self.view_only = self.launch.mode == ConnectionMode::Watch;
         self.refresh_visibility(None);
-        window.focus(&self.focus, cx);
+        // The file manager owns its own local keyboard shortcuts and focus.
+        if self.launch.mode != ConnectionMode::Files {
+            window.focus(&self.focus, cx);
+        }
         if let Some(term) = &mut self.terminal {
             term.measure_window(window, cx);
             for command in term.start(sid) {
@@ -504,6 +538,23 @@ impl Remote {
         cx: &mut Context<Self>,
     ) {
         let Some(sid) = self.sid() else { return };
+        // The standalone manager owns the file stream. Other host reports
+        // cannot arm an input device, change audio or create a video surface.
+        if self.launch.mode == ConnectionMode::Files {
+            if let SessionUpdate::Event(event) = update {
+                match *event {
+                    closed @ SessionEvent::Closed { .. } => self.event(closed, window, cx),
+                    SessionEvent::ViewOnly { on: true, .. }
+                    | SessionEvent::ViewOnly { locked: true, .. } => {
+                        self.close_media(window);
+                        self.phase = Phase::Failed(Problem::HostEnded);
+                    }
+                    _ => return,
+                }
+                cx.notify();
+            }
+            return;
+        }
         match update {
             SessionUpdate::Event(event) => {
                 if let Some(term) = &mut self.terminal {
@@ -881,7 +932,7 @@ impl Remote {
         self.tools.gamepads = None;
         let events = self.keyboard.release();
         if let Some(sid) = self.sid()
-            && self.terminal.is_none()
+            && self.launch.mode.has_video()
             && !self.view_only
         {
             self.send(Command::Input { sid, events });
@@ -1120,6 +1171,23 @@ impl Remote {
             }
             Phase::Failed(problem) => {
                 panel = panel.child(session_problem(problem, local));
+                if self.launch.mode == ConnectionMode::Files
+                    && matches!(
+                        problem,
+                        Problem::Failed { .. }
+                            | Problem::PeerIncompatible { .. }
+                            | Problem::NoSession
+                            | Problem::HostUnresponsive
+                            | Problem::HostEnded
+                            | Problem::Kicked
+                            | Problem::SessionEnded
+                    )
+                {
+                    panel = panel.child(note(tr(
+                        "请确认双方均已更新至支持文件管理器的 Windows 或 macOS 版本。请对方在「共享本机 → 访问与隐私」中开启「允许文件管理器」，并关闭「仅允许观看」。",
+                        "Both computers need a Windows or macOS build with file transfer. On the host, open Share this device → Access & privacy, enable Allow file manager and turn off view-only mode.",
+                    )));
+                }
                 if !problem.is_final() {
                     actions = actions.child(
                         Button::new("retry")
@@ -1167,6 +1235,51 @@ impl Render for Remote {
             return self.prompt(window, cx);
         };
         let sid = connection.info.sid;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(manager) = &self.manager {
+            // Return before attaching the remote keyboard, mouse and
+            // clipboard handlers. Text fields and drag targets stay local.
+            let header = row()
+                .min_w_0()
+                .pr_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .child(self.launch.title()),
+                )
+                .child(icon("shield-check", 15.).text_color(shade(GREEN)))
+                .child(note(format!(
+                    "{}  {}",
+                    tr("安全码", "Safety code"),
+                    connection.info.safety
+                )))
+                .child(
+                    Button::new("disconnect-files")
+                        .ghost()
+                        .h(px(26.))
+                        .icon(icon("unplug", 14.))
+                        .label(tr("断开", "Disconnect"))
+                        .on_click(|_, w, _| w.remove_window()),
+                );
+            let header = if window.is_fullscreen() {
+                header
+                    .h(px(CAPTION))
+                    .px_3()
+                    .bg(session_material())
+                    .into_any_element()
+            } else {
+                caption(window, header)
+                    .bg(session_material())
+                    .into_any_element()
+            };
+            return backdrop(window)
+                .child(header)
+                .when(self.has_notice(), |r| r.child(self.notice_row(cx)))
+                .child(column().flex_1().min_w_0().min_h_0().child(manager.clone()));
+        }
         let content = if let Some(term) = &self.terminal {
             let controller = self.controller.clone();
             term.view(

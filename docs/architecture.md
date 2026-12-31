@@ -388,6 +388,12 @@ With **A/V sync** turned on (speaker menu in the toolbar):
 
 The delay from painting to the Canvas to the pixels lighting up is estimated at 8 ms (not measured with a camera).
 
+## Standalone file sessions
+
+The native manager requests `SessionMode::Files` (6) during the handshake. The host must allow control and file management. Directory operations start after handshake confirmation. An unsupported mode fails without falling back to desktop control. Disabling file management, revoking pairing or enforcing view-only access ends the session.
+
+`FileMsg::Manager` shares the ordered bulk lane with file offers. A request ID identifies each operation and an offer ID binds the selection. Listings are paginated. The host pulls uploads and acknowledges publication. The controller checks download names against the selection and releases the offer after saving. File contents use the existing file streams and relay limits. Closing the window or disconnecting cancels the queue.
+
 ## Files on the clipboard
 
 Copy files or folders on one side and paste them on the other, in either direction. **Copying only sends a list; the contents travel when you paste**: copying a huge folder doesn't start a transfer, and nothing is sent unless you paste. The protocol is in `airhand_proto::files`, and the implementation shared by both ends is in `airhand_link::files` (one `Files` per session; host and controller can both give and take). It follows the clipboard sync switch: when the controller turns sync off, files aren't synced either.

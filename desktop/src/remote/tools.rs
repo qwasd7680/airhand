@@ -617,6 +617,40 @@ impl Remote {
         self.stop_camera();
     }
 
+    pub(super) fn mic_button(&self, sid: u32, cx: &Context<Self>) -> Option<Button> {
+        if !self.in_control_mode() || !self.interactive() {
+            return None;
+        }
+        let on = self.tools.microphone.is_some();
+        let title = self.tools.mic_offer?.mic_title(on);
+        let generation = self.tools.mic_generation;
+        Some(
+            toolbar::glass::action(cx, "mic-toolbar", if on { "mic" } else { "mic-off" }, title)
+                .when(on, |b| toolbar::glass::selected(b, cx))
+                .toggled(on)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if this.sid() != Some(sid)
+                        || this.tools.mic_generation != generation
+                        || !w.is_window_active()
+                        || !this.in_control_mode()
+                    {
+                        return;
+                    }
+                    w.focus(&this.focus, cx);
+                    if on {
+                        // Never turn a queued Stop click into a new capture after blur.
+                        this.stop_mic();
+                    } else if this.tools.mic_offer.is_some() && this.interactive() {
+                        // Open, don't toggle: closing More would also stop any other
+                        // shared devices. Only the explicit menu action starts audio.
+                        this.switch_panel(w);
+                        this.dock.panel = Some(Panel::More);
+                    }
+                    cx.notify();
+                })),
+        )
+    }
+
     fn start_mic(&mut self, sid: u32) {
         let Some(media) = self.media.upgrade() else {
             return;

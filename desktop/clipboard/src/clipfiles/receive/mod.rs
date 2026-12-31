@@ -10,10 +10,12 @@ use tokio::sync::oneshot;
 
 #[cfg(target_os = "macos")]
 use super::macos::staging;
+pub(super) mod resume;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod staging;
 pub(super) mod transfer;
+pub use resume::{discard_partial, file_error, recover, save_resumable};
 pub use staging::rename_exclusive;
 pub use transfer::upload_component;
 
@@ -115,6 +117,7 @@ impl Worker {
                                 },
                                 is_zh,
                                 false,
+                                None,
                             )
                             .await
                         },
@@ -236,26 +239,32 @@ fn save_session(
             |done, total| progress.borrow_mut()(done, total),
             controller.unwrap_or(false),
             controller.is_none(),
+            None,
         )
         .await
     };
+    offer
+        .runtime()
+        .block_on(with_stage(dest, cancel, controller.is_some(), save))
+}
+
+async fn with_stage<T>(
+    dest: &Path,
+    cancel: oneshot::Receiver<()>,
+    _controller: bool,
+    save: impl AsyncFnOnce(&staging::Stage) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
     #[cfg(windows)]
-    if controller.is_some() {
-        offer
-            .runtime()
-            .block_on(staging::receive(dest, cancel, save))
+    if _controller {
+        staging::receive(dest, cancel, save).await
     } else {
-        offer
-            .runtime()
-            .block_on(staging::receive_at(None, dest, cancel, save))
+        staging::receive_at(None, dest, cancel, save).await
     }
     #[cfg(target_os = "macos")]
     {
         let paths = airhand_paths::DesktopPaths::for_user()?;
         let storage = staging::Storage::new(&paths, std::env::current_exe().ok());
-        offer
-            .runtime()
-            .block_on(staging::receive(&storage, dest, cancel, save))
+        staging::receive(&storage, dest, cancel, save).await
     }
 }
 
@@ -265,6 +274,7 @@ pub fn shutdown() {
     if let Some(worker) = WORKER.lock().unwrap().take() {
         worker.stop_and_join();
     }
+    resume::shutdown();
 }
 
 /// Let the destination filesystem arbitrate case, Unicode normalization, and concurrent copies.

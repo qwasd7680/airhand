@@ -1,17 +1,51 @@
 //! Keep the exact destination with each submission. Navigating elsewhere
 //! must never retarget a pending download or refresh the wrong folder.
 use super::*;
+use airhand_link::files::TransferPolicy;
+
+const MAX_RECONNECTS: u8 = 3;
+
+fn route(policy: TransferPolicy) -> String {
+    if policy.direct {
+        return tr("直连", "Direct").into();
+    }
+    let mut text = match policy.relay_limit {
+        Some(0) => {
+            return tr(
+                "中转禁止传文件，请使用直连",
+                "Relay transfers disabled. Use a direct connection.",
+            )
+            .into();
+        }
+        Some(n) => format!("{} {}", tr("中转每批上限", "Relay batch limit"), size(n)),
+        None if policy.segment.is_some() => tr("中转", "Relay").into(),
+        None => tr("中转不限大小", "Relay · no size limit").into(),
+    };
+    if let Some(n) = policy.segment {
+        text.push_str(&format!(
+            " · {} {}",
+            tr("自动分片", "Auto segment"),
+            size(n)
+        ));
+    }
+    text
+}
 
 #[derive(Default)]
 pub(super) struct Queue {
     rows: Vec<Transfer>,
     scroll: UniformListScrollHandle,
+    policy: Option<TransferPolicy>,
 }
 
 #[derive(PartialEq, Eq)]
 enum State {
     Queued,
     Running,
+    Checking,
+    Retrying(u8),
+    Interrupted,
+    Awaiting,
     Cancelling,
     Saved(u32),
     Cancelled,
@@ -20,7 +54,15 @@ enum State {
 
 impl State {
     fn pending(&self) -> bool {
-        matches!(self, Self::Queued | Self::Running | Self::Cancelling)
+        matches!(
+            self,
+            Self::Queued
+                | Self::Running
+                | Self::Checking
+                | Self::Retrying(_)
+                | Self::Awaiting
+                | Self::Cancelling
+        )
     }
 }
 
@@ -29,6 +71,14 @@ pub(super) struct Transfer {
     name: String,
     count: usize,
     dest: Folder,
+    // A new submission gets a new UI id, but preserves the original token,
+    // sources and destination even after either pane has navigated elsewhere.
+    action: Option<Action>,
+    reconnects: u8,
+    verified: bool,
+    limit: Option<u64>,
+    resuming: bool,
+    started: bool,
     state: State,
     done: u64,
     total: Option<u64>,
@@ -47,22 +97,73 @@ pub(super) fn size(bytes: u64) -> String {
 }
 
 impl Transfer {
-    pub(super) fn new(id: u64, name: String, count: usize, dest: Folder) -> Self {
-        Self {
+    pub(super) fn new(id: u64, action: &Action) -> Option<Self> {
+        let (name, count, dest) = match action {
+            Action::Upload { dir, paths, .. } => (
+                paths.first()?.file_name()?.to_string_lossy().into_owned(),
+                paths.len(),
+                Folder::Remote(dir.clone()),
+            ),
+            Action::Download { dest, names, .. } => (
+                names.first()?.clone(),
+                names.len(),
+                Folder::Local(dest.clone()),
+            ),
+            _ => return None,
+        };
+        Some(Self {
             id,
             name,
             count,
             dest,
+            action: Some(action.clone()),
+            reconnects: 0,
+            verified: false,
+            limit: None,
+            resuming: false,
+            started: false,
             state: State::Queued,
             done: 0,
             total: None,
             sample: None,
             rate: 0,
+        })
+    }
+
+    fn reset_rate(&mut self) {
+        self.sample = None;
+        self.rate = 0;
+        self.limit = None;
+    }
+
+    fn retry(&mut self, next: &mut u64, verified: bool, submit: impl FnOnce(u64, Action) -> bool) {
+        let Some(action @ (Action::Upload { .. } | Action::Download { .. })) = &self.action else {
+            return;
+        };
+        let automatic = self.state == State::Awaiting;
+        if !automatic && !matches!(self.state, State::Failed(_) | State::Interrupted) {
+            return;
         }
+        *next += 1;
+        if !submit(*next, action.clone()) {
+            self.state = State::Failed(busy());
+            return;
+        }
+        self.id = *next;
+        self.reconnects = if automatic { self.reconnects + 1 } else { 0 };
+        self.resuming = verified && self.started;
+        self.started = false;
+        self.reset_rate();
+        self.state = State::Queued;
     }
 
     fn progress(&mut self, done: u64, total: Option<u64>, now: Instant) {
-        let (at, bytes) = *self.sample.get_or_insert((now, 0));
+        // The first report may already include gigabytes from a checkpoint.
+        if done < self.done {
+            self.sample = None;
+            self.rate = 0;
+        }
+        let (at, bytes) = *self.sample.get_or_insert((now, done));
         let elapsed = now.duration_since(at).as_secs_f64();
         if elapsed >= 0.5 {
             self.rate = (done.saturating_sub(bytes) as f64 / elapsed) as u64;
@@ -75,11 +176,31 @@ impl Transfer {
     fn status(&self) -> (String, Rgba) {
         match &self.state {
             State::Queued => (tr("排队中", "Queued").into(), shade(MUTED)),
+            State::Checking => (
+                tr("正在校验 SHA-256…", "Checking SHA-256…").into(),
+                shade(BLUE),
+            ),
+            State::Interrupted => (
+                tr("连接中断，等待重连", "Interrupted · waiting for connection").into(),
+                shade(MUTED),
+            ),
+            State::Awaiting => (
+                tr("等待确认续传支持…", "Checking resume support…").into(),
+                shade(MUTED),
+            ),
+            State::Retrying(attempt) => (
+                format!("{} · {attempt}/3", tr("等待重试", "Waiting to retry")),
+                shade(MUTED),
+            ),
             State::Running if self.done == 0 && self.total.is_none() => {
                 (tr("正在准备…", "Preparing…").into(), shade(BLUE))
             }
             State::Running => {
-                let mut text = size(self.done);
+                let mut text = if self.resuming {
+                    format!("{} · {}", tr("续传", "Resuming"), size(self.done))
+                } else {
+                    size(self.done)
+                };
                 if let Some(total) = self.total {
                     text.push_str(&format!(" / {}", size(total)));
                 }
@@ -98,6 +219,10 @@ impl Transfer {
                 (text, shade(BLUE))
             }
             State::Cancelling => (tr("正在取消…", "Cancelling…").into(), shade(MUTED)),
+            State::Saved(0) if self.verified => (
+                tr("已完成 · SHA-256 校验通过", "Complete · SHA-256 verified").into(),
+                color(0x087d5b, 0x6beacb),
+            ),
             State::Saved(0) => (tr("已完成", "Complete").into(), color(0x087d5b, 0x6beacb)),
             State::Saved(n) => (
                 format!("{} {n} {}", tr("已跳过", "Skipped"), tr("项", "items")),
@@ -205,8 +330,36 @@ impl Transfer {
                         .iter_mut()
                         .find(|job| job.id == id && job.state.pending())
                     {
-                        job.state = State::Cancelling;
-                        this.client.cancel(id);
+                        if job.state == State::Awaiting {
+                            job.state = State::Cancelled;
+                            job.action = None;
+                        } else {
+                            job.state = State::Cancelling;
+                            this.client.cancel(id);
+                        }
+                        this.refresh_destinations(cx);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
+        } else if matches!(self.state, State::Interrupted | State::Failed(_))
+            && self.action.is_some()
+        {
+            let hint = tr("重试此任务", "Retry transfer");
+            Button::new(("retry-job", id as usize))
+                .ghost()
+                .small()
+                .compact()
+                .icon(icon("refresh-cw", 15.))
+                .accessibility_label(hint)
+                .tooltip(hint)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(job) = this.queue.rows.iter_mut().find(|job| job.id == id) {
+                        let client = &this.client;
+                        let verified = this.queue.policy.is_some_and(|p| p.verified);
+                        job.retry(&mut this.next, verified, |id, action| {
+                            client.submit(id, action)
+                        });
                         cx.notify();
                     }
                 }))
@@ -228,10 +381,64 @@ impl Queue {
         self.rows.iter().any(|job| job.state.pending())
     }
 
-    pub(super) fn closed(&mut self, message: String) {
+    pub(super) fn closed(&mut self) {
         for job in &mut self.rows {
-            if job.state.pending() {
-                job.state = State::Failed(message.clone());
+            if job.state == State::Cancelling {
+                job.state = State::Cancelled;
+                job.action = None;
+            } else if job.state.pending() && job.state != State::Awaiting {
+                job.state = State::Interrupted;
+            }
+        }
+    }
+
+    pub(super) fn suspend(&mut self) {
+        self.closed();
+        let verified = self.policy.take().is_some_and(|policy| policy.verified);
+        for job in &mut self.rows {
+            if job.state != State::Interrupted {
+                continue;
+            }
+            job.reset_rate();
+            job.state = if !verified {
+                State::Failed(
+                    tr(
+                        "无法确认断点，请检查目标目录后再重试。",
+                        "Resume unavailable. Check the destination before retrying.",
+                    )
+                    .into(),
+                )
+            } else if job.reconnects >= MAX_RECONNECTS {
+                State::Failed(
+                    tr(
+                        "已达到自动续传次数上限，可手动重试。",
+                        "Resume limit reached. Retry manually.",
+                    )
+                    .into(),
+                )
+            } else {
+                State::Awaiting
+            };
+        }
+    }
+
+    /// Only a new file session's first listing can release the saved queue.
+    /// If it cannot confirm support, never replay a possibly published write.
+    pub(super) fn restore(&mut self, next: &mut u64, mut submit: impl FnMut(u64, Action) -> bool) {
+        let verified = self.policy.is_some_and(|policy| policy.verified);
+        for job in &mut self.rows {
+            if job.state == State::Awaiting {
+                if verified {
+                    job.retry(next, verified, &mut submit);
+                } else {
+                    job.state = State::Failed(
+                        tr(
+                            "对方不支持续传，请检查目标目录后再重试。",
+                            "Host cannot resume. Check the destination before retrying.",
+                        )
+                        .into(),
+                    );
+                }
             }
         }
     }
@@ -244,7 +451,25 @@ impl Queue {
 
     pub(super) fn update(&mut self, event: Event) -> Option<Folder> {
         let id = match &event {
+            Event::Policy {
+                verified,
+                direct,
+                relay_limit,
+                segment,
+            } => {
+                self.policy = Some(TransferPolicy {
+                    verified: *verified,
+                    direct: *direct,
+                    relay_limit: *relay_limit,
+                    segment: *segment,
+                });
+                return None;
+            }
             Event::Started { id }
+            | Event::Checking { id, .. }
+            | Event::Retrying { id, .. }
+            | Event::Interrupted { id }
+            | Event::Rate { id, .. }
             | Event::Finished { id, .. }
             | Event::Progress { id, .. }
             | Event::Cancelled { id }
@@ -255,25 +480,126 @@ impl Queue {
             .rows
             .iter_mut()
             .find(|job| job.id == id && job.state.pending())?;
+        if job.state == State::Cancelling
+            && !matches!(
+                event,
+                Event::Finished { .. }
+                    | Event::Failed { .. }
+                    | Event::Interrupted { .. }
+                    | Event::Cancelled { .. }
+            )
+        {
+            return None;
+        }
         match event {
-            Event::Started { .. } if job.state != State::Cancelling => {
+            Event::Started { .. } => {
                 job.state = State::Running;
-                job.sample = Some((Instant::now(), 0));
+                job.started = true;
+                job.reset_rate();
+            }
+            Event::Rate {
+                bytes_per_second, ..
+            } => job.limit = bytes_per_second,
+            Event::Checking { active, .. } => {
+                job.state = if active {
+                    State::Checking
+                } else {
+                    State::Running
+                };
+                job.sample = None;
+                job.rate = 0;
+            }
+            Event::Retrying { attempt, .. } => {
+                job.state = State::Retrying(attempt);
+                job.resuming = self.policy.is_some_and(|p| p.verified);
+                job.reset_rate();
+            }
+            Event::Interrupted { .. } => {
+                job.state = if job.state == State::Cancelling {
+                    State::Cancelled
+                } else {
+                    State::Interrupted
+                };
             }
             Event::Progress { done, total, .. } => {
+                if matches!(job.state, State::Retrying(_)) {
+                    job.state = State::Running;
+                }
                 job.progress(done, total, Instant::now());
             }
-            Event::Finished { skipped, .. } => job.state = State::Saved(skipped),
+            Event::Finished { skipped, .. } => {
+                job.verified = self.policy.is_some_and(|p| p.verified);
+                job.state = State::Saved(skipped);
+            }
             Event::Cancelled { .. } => job.state = State::Cancelled,
+            Event::Failed { .. } if job.state == State::Cancelling => job.state = State::Cancelled,
             Event::Failed { reason, .. } => job.state = State::Failed(reason),
             _ => {}
         }
+        if matches!(job.state, State::Saved(_) | State::Cancelled) {
+            job.action = None;
+        }
         // Completed top-level items are retained even on failure or cancellation.
-        (!job.state.pending() && job.sample.is_some()).then(|| job.dest.clone())
+        (!job.state.pending() && job.started && job.state != State::Interrupted)
+            .then(|| job.dest.clone())
+    }
+
+    fn network_label(&self) -> String {
+        let Some(policy) = self.policy else {
+            return tr("正在确认传输能力…", "Checking transfer support…").into();
+        };
+        let route = route(policy);
+        if !policy.direct && policy.relay_limit == Some(0) {
+            return route;
+        }
+        if !policy.verified {
+            return format!(
+                "{route} · {}",
+                tr("兼容模式 · 不自动续传", "Legacy mode · no auto-resume")
+            );
+        }
+        let limit = self
+            .rows
+            .iter()
+            .find(|job| matches!(job.state, State::Running))
+            .and_then(|job| job.limit);
+        let mode = tr("智能限速", "Adaptive rate");
+        if let Some(rate) = limit {
+            format!("{route} · {mode} {}/s", size(rate))
+        } else {
+            format!("{route} · SHA-256 · {mode}")
+        }
     }
 
     pub(super) fn view(&self, w: &Window, cx: &Context<Manager>) -> Div {
         let pending = self.rows.iter().filter(|t| t.state.pending()).count();
+        let label = self.network_label();
+        let hint = match self.policy {
+            Some(policy)
+                if !policy.direct && policy.segment.is_some() && policy.relay_limit.is_none() =>
+            {
+                let help = tr(
+                    "按中转服务器的单流上限自动分片，接收后校验并合成一个文件。",
+                    "Files are split at the relay's stream limit and verified as a single file on receipt.",
+                );
+                format!("{label}\n{help}")
+            }
+            Some(policy) if !policy.direct && policy.relay_limit.is_some_and(|n| n > 0) => {
+                let help = if policy.verified {
+                    tr(
+                        "整批超限时可分批发送或使用直连。更新两端可自动识别单流上限，仍须遵守服务器设置的整批上限。",
+                        "Send smaller batches or connect directly. Updated peers detect the stream limit and respect any separate batch limit.",
+                    )
+                } else {
+                    tr(
+                        "文件超限时可使用直连。更新两端后才能续传和校验文件。",
+                        "Use a direct connection for larger files. Update both devices for resume and integrity checks.",
+                    )
+                };
+                format!("{label}\n{help}")
+            }
+            _ => label.clone(),
+        };
         let title = row()
             .h(px(38.))
             .px_3()
@@ -287,7 +613,17 @@ impl Queue {
             .when(pending > 0, |r| {
                 r.child(note(format!("{pending} {}", tr("项待完成", "pending"))))
             })
-            .child(div().flex_1())
+            .child(
+                note(label)
+                    .id("file-network")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(12.))
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                    }),
+            )
             .when(self.rows.len() > pending, |r| {
                 r.child(
                     Button::new("clear-transfers")
@@ -340,20 +676,39 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, Folder, Queue, State, Transfer};
+    use super::{
+        Action, Event, Folder, MAX_RECONNECTS, Queue, State, Transfer, TransferPolicy, route, tr,
+    };
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    fn upload(id: u64) -> Transfer {
+        Transfer::new(
+            id,
+            &Action::Upload {
+                dir: vec!["Documents".into()],
+                paths: vec![PathBuf::from("archive.zip")],
+                token: [id as u8; 16],
+            },
+        )
+        .unwrap()
+    }
+
+    fn policy(verified: bool) -> Event {
+        Event::Policy {
+            direct: false,
+            verified,
+            relay_limit: Some(512 << 20),
+            segment: Some(50 << 20),
+        }
+    }
 
     #[test]
     fn late_events_cannot_retarget_or_revive_jobs() {
         let dest = Folder::Remote(vec!["Documents".into()]);
         let mut q = Queue::default();
-        q.push(Transfer::new(1, "file.txt".into(), 1, dest.clone()));
-        q.push(Transfer::new(
-            2,
-            "other.txt".into(),
-            1,
-            Folder::Remote(vec!["Downloads".into()]),
-        ));
+        q.push(upload(1));
+        q.push(upload(2));
         q.update(Event::Started { id: 1 });
         q.rows[0].state = State::Cancelling;
         q.update(Event::Progress {
@@ -366,14 +721,14 @@ mod tests {
         assert_eq!(q.update(Event::Finished { id: 1, skipped: 0 }), None);
         assert!(q.rows[0].state == State::Cancelled);
         assert!(q.rows[1].state == State::Queued);
-        q.closed("disconnected".into());
+        q.closed();
         assert!(q.rows[0].state == State::Cancelled);
-        assert!(q.rows[1].state == State::Failed("disconnected".into()));
+        assert!(q.rows[1].state == State::Interrupted);
     }
 
     #[test]
     fn rates_allow_an_unknown_size_and_ignore_zero_time() {
-        let mut job = Transfer::new(4, "资料".into(), 2, Folder::Remote(vec![]));
+        let mut job = upload(4);
         let now = Instant::now();
         job.progress(0, None, now);
         job.progress(1024, None, now + Duration::from_millis(500));
@@ -381,5 +736,181 @@ mod tests {
         job.progress(2048, Some(2048), now + Duration::from_secs(1));
         assert_eq!(job.rate, 2048);
         assert_eq!(job.total, Some(2048));
+        job.reset_rate();
+        job.progress(1 << 30, None, now);
+        job.progress((1 << 30) + 1024, None, now + Duration::from_millis(500));
+        assert_eq!(job.rate, 2048);
+    }
+
+    #[test]
+    fn only_unfinished_transfers_resume_with_original_tokens_and_new_job_ids() {
+        let mut q = Queue::default();
+        assert!(
+            Transfer::new(
+                1,
+                &Action::Create {
+                    dir: vec![],
+                    name: "x".into()
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            Transfer::new(
+                1,
+                &Action::Rename {
+                    dir: vec![],
+                    name: "x".into(),
+                    new_name: "y".into()
+                }
+            )
+            .is_none()
+        );
+        q.update(policy(true));
+        for id in 1..=4 {
+            q.push(upload(id));
+        }
+        q.push(
+            Transfer::new(
+                5,
+                &Action::Download {
+                    token: [5; 16],
+                    dir: vec!["Downloads".into()],
+                    names: vec!["资料.txt".into()],
+                    dest: "original".into(),
+                },
+            )
+            .unwrap(),
+        );
+        q.update(Event::Finished { id: 1, skipped: 0 });
+        q.rows[1].state = State::Cancelling;
+        q.update(Event::Failed {
+            id: 3,
+            reason: "denied".into(),
+        });
+        q.update(Event::Started { id: 4 });
+        q.update(Event::Interrupted { id: 4 });
+        q.suspend();
+        assert!(q.busy());
+        assert!(q.rows[0].state == State::Saved(0));
+        assert!(q.rows[0].action.is_none());
+        assert!(q.rows[1].state == State::Cancelled);
+        assert!(matches!(q.rows[2].state, State::Failed(_)));
+        q.update(policy(true));
+        let mut next = 5;
+        q.restore(&mut next, |id, action| {
+            match action {
+                Action::Upload { dir, paths, token } => {
+                    assert_eq!(id, 6);
+                    assert_eq!(dir, ["Documents"]);
+                    assert_eq!(paths, [PathBuf::from("archive.zip")]);
+                    assert_eq!(token, [4; 16]);
+                }
+                Action::Download {
+                    dir,
+                    names,
+                    dest,
+                    token,
+                } => {
+                    assert_eq!(id, 7);
+                    assert_eq!(dir, ["Downloads"]);
+                    assert_eq!(dest, PathBuf::from("original"));
+                    assert_eq!(names, ["资料.txt"]);
+                    assert_eq!(token, [5; 16]);
+                }
+                _ => panic!("unexpected operation"),
+            }
+            true
+        });
+        assert_eq!(next, 7);
+        q.restore(&mut next, |_, _| panic!("submitted twice"));
+        q.update(Event::Finished { id: 4, skipped: 0 });
+        assert!(q.rows[3].state == State::Queued);
+        q.update(Event::Started { id: 6 });
+        assert!(q.rows[3].resuming);
+        q.update(Event::Checking {
+            id: 6,
+            active: true,
+        });
+        assert!(q.rows[3].state == State::Checking);
+        q.update(Event::Checking {
+            id: 6,
+            active: false,
+        });
+        q.update(Event::Rate {
+            id: 6,
+            bytes_per_second: Some(1024),
+        });
+        assert!(q.network_label().contains("KiB/s"));
+        q.update(Event::Retrying { id: 6, attempt: 1 });
+        assert!(q.rows[3].state == State::Retrying(1));
+        q.update(Event::Progress {
+            id: 6,
+            done: 100,
+            total: Some(200),
+        });
+        assert!(q.rows[3].state == State::Running);
+    }
+
+    #[test]
+    fn auto_resume_requires_both_grants_and_stops_at_the_budget() {
+        for (old, new) in [(true, false), (false, true)] {
+            let mut q = Queue::default();
+            q.push(upload(1));
+            q.update(policy(old));
+            q.suspend();
+            q.update(policy(new));
+            q.restore(&mut 1, |_, _| panic!("legacy peer"));
+            assert!(matches!(q.rows[0].state, State::Failed(_)));
+        }
+        let mut q = Queue::default();
+        q.push(upload(1));
+        let mut next = 1;
+        q.update(policy(true));
+        for _ in 0..MAX_RECONNECTS {
+            q.suspend();
+            q.update(policy(true));
+            q.restore(&mut next, |_, _| true);
+            assert!(q.rows[0].state == State::Queued);
+        }
+        q.suspend();
+        q.update(policy(true));
+        q.restore(&mut next, |_, _| panic!("unbounded retry"));
+        assert!(matches!(q.rows[0].state, State::Failed(_)));
+        q.rows[0].retry(
+            &mut next,
+            true,
+            |_, action| matches!(action, Action::Upload {token,..} if token == [1;16]),
+        );
+        assert!(q.rows[0].state == State::Queued);
+        assert_eq!(q.rows[0].reconnects, 0);
+    }
+
+    #[test]
+    fn display_distinguishes_batch_limit_from_segment_size_and_direct_routes() {
+        let mut p = TransferPolicy {
+            verified: true,
+            direct: false,
+            relay_limit: Some(512 << 20),
+            segment: Some(50 << 20),
+        };
+        assert!(route(p).contains("512.0 MiB"));
+        assert!(route(p).contains("50.0 MiB"));
+        p.relay_limit = None;
+        assert_eq!(
+            route(p),
+            format!(
+                "{} · {} 50.0 MiB",
+                tr("中转", "Relay"),
+                tr("自动分片", "Auto segment")
+            )
+        );
+        p.segment = Some(12_345);
+        assert!(route(p).contains("12.1 KiB"));
+        p.direct = true;
+        assert_eq!(route(p), tr("直连", "Direct"));
+        p.direct = false;
+        p.relay_limit = Some(0);
+        assert!(!route(p).contains("KiB"));
     }
 }

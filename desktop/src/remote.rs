@@ -99,6 +99,8 @@ pub struct Remote {
     terminal: Option<Terminal>,
     #[cfg(any(windows, target_os = "macos"))]
     manager: Option<Entity<manager::Manager>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    resume_files: Option<manager::Resume>,
     terminal_name: Option<Entity<InputState>>,
     keyboard: Keyboard,
     cursor: cursor::Cursor,
@@ -231,6 +233,8 @@ impl Remote {
             terminal: (launch.mode == ConnectionMode::Terminal).then(Terminal::new),
             #[cfg(any(windows, target_os = "macos"))]
             manager: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            resume_files: None,
             terminal_name: None,
             access: Default::default(),
             view_only: launch.mode == ConnectionMode::Watch,
@@ -315,8 +319,7 @@ impl Remote {
     fn close_media(&mut self, window: &mut Window) {
         #[cfg(any(windows, target_os = "macos"))]
         {
-            // A reconnected channel has its own queue and grants. Never
-            // replay a file write or rename from the old session.
+            // The old channel and its grants never cross a connection boundary.
             self.manager = None;
         }
         self.stop_annotation();
@@ -356,12 +359,15 @@ impl Remote {
         self.close_media(window);
         self.phase = Phase::Connecting;
         self.waiting = false;
-        self.notice = (automatic && self.launch.mode == ConnectionMode::Files).then(|| {
-            tr(
-                "文件连接曾中断。未完成的操作不会自动重试，请核对两侧目录后重新选择。",
-                "The file session was interrupted. Check both folders before retrying unfinished operations.",
-            ).into()
-        });
+        self.notice = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        if !automatic {
+            // Never resume through a new pairing, an explicit retry after a
+            // failed handshake or a change of the trusted host identity.
+            self.resume_files = None;
+        } else if let Some(resume) = &self.resume_files {
+            self.notice = resume.notice();
+        }
         self.host_notices = Default::default();
         self.performance = Default::default();
         self.settings = self.launch.options(None).settings;
@@ -453,6 +459,10 @@ impl Remote {
         let connection = match result {
             Ok(c) => c,
             Err(error) => {
+                #[cfg(any(windows, target_os = "macos"))]
+                if self.resume_files.take().is_some() {
+                    self.notice = None;
+                }
                 self.close_media(window);
                 self.phase = match error {
                     Problem::PairingRequired | Problem::PairingFailed => {
@@ -468,12 +478,17 @@ impl Remote {
         let sid = info.sid;
         #[cfg(any(windows, target_os = "macos"))]
         if self.launch.mode == ConnectionMode::Files {
+            let resume = self
+                .resume_files
+                .take()
+                .filter(|r| r.matches(&info.host_key));
+            self.notice = None;
             let Some(channel) = self.controller.service.file_manager(sid) else {
                 self.close_media(window);
                 self.phase = Phase::Failed(Problem::NoSession);
                 return;
             };
-            self.manager = Some(cx.new(|cx| manager::Manager::new(channel, window, cx)));
+            self.manager = Some(cx.new(|cx| manager::Manager::new(channel, resume, window, cx)));
         }
         let target = &mut self.launch.device;
         let save = self.workspace.update(cx, |state, cx| {
@@ -857,6 +872,15 @@ impl Remote {
             }
             SessionEvent::Notice { notice } => self.host_notices.update(notice),
             SessionEvent::Closed { reason, recovery } => {
+                #[cfg(any(windows, target_os = "macos"))]
+                if matches!(recovery, policy::Retry::After { .. })
+                    && let (Some(manager), Some(connection)) = (&self.manager, &self.connection)
+                {
+                    self.resume_files = Some(
+                        manager.update(cx, |m, _| m.suspend(connection.info.host_key.clone())),
+                    );
+                    self.notice = self.resume_files.as_ref().and_then(manager::Resume::notice);
+                }
                 self.close_media(window);
                 if let policy::Retry::After { delay_ms, .. } = recovery {
                     // A scheduled reconnect still owns its window. Don't offer

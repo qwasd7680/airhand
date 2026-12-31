@@ -15,6 +15,7 @@ use airhand_proto::files::{CHUNK, FileEntry, FileError, FileKind, MAX_TREE, vali
 use anyhow::{Context, Result, ensure};
 
 use super::available_name;
+use super::resume::{Attempt, Receipt};
 use super::staging::{Stage, private_dir};
 
 macro_rules! tr {
@@ -23,34 +24,47 @@ macro_rules! tr {
     };
 }
 
-fn remote_error(e: FileError, is_zh: bool) -> anyhow::Error {
-    anyhow::Error::msg(match e {
-        FileError::TooLarge => tr!(
-            is_zh,
-            "超出中转服务器的文件大小上限。",
-            "The files exceed the relay's size limit."
-        ),
-        FileError::Changed | FileError::NotFound => tr!(
-            is_zh,
-            "源文件已改变或被移除，请重新复制。",
-            "The source file changed or was removed. Copy it again."
-        ),
-        FileError::Closed | FileError::Expired => tr!(
-            is_zh,
-            "文件清单已失效，请在连接中重新复制。",
-            "The offer expired. Copy the files again while connected."
-        ),
-        FileError::Denied => tr!(
-            is_zh,
-            "对方没有权限读取源文件。",
-            "The other device cannot read the source file."
-        ),
-        _ => tr!(
-            is_zh,
-            "读取远程文件失败（{e:?}）。",
-            "Could not read the remote files ({e:?})."
-        ),
-    })
+pub(super) fn remote_error(e: FileError, is_zh: bool) -> anyhow::Error {
+    super::resume::failure(
+        e,
+        match e {
+            FileError::Integrity => tr!(
+                is_zh,
+                "SHA-256 校验失败，未保存损坏的文件。",
+                "SHA-256 verification failed. The damaged file was not saved."
+            ),
+            FileError::Busy => tr!(
+                is_zh,
+                "文件传输忙，请稍后重试。",
+                "Transfer busy. Try again shortly."
+            ),
+            FileError::TooLarge => tr!(
+                is_zh,
+                "超出中转服务器的文件大小上限。",
+                "The files exceed the relay's size limit."
+            ),
+            FileError::Changed | FileError::NotFound => tr!(
+                is_zh,
+                "源文件已改变或被移除，请重新复制。",
+                "The source file changed or was removed. Copy it again."
+            ),
+            FileError::Closed | FileError::Expired => tr!(
+                is_zh,
+                "文件清单已失效，请在连接中重新复制。",
+                "The offer expired. Copy the files again while connected."
+            ),
+            FileError::Denied => tr!(
+                is_zh,
+                "对方没有权限读取源文件。",
+                "The other device cannot read the source file."
+            ),
+            _ => tr!(
+                is_zh,
+                "读取远程文件失败（{e:?}）。",
+                "Could not read the remote files ({e:?})."
+            ),
+        },
+    )
 }
 
 fn new_file(path: &Path) -> std::io::Result<File> {
@@ -112,6 +126,7 @@ pub(super) async fn download(
     progress: impl Fn(u64, Option<u64>),
     is_zh: bool,
     upload: bool,
+    attempt: Option<&Attempt<'_>>,
 ) -> Result<(usize, usize)> {
     let check = || {
         if offer.is_current() {
@@ -131,10 +146,11 @@ pub(super) async fn download(
         );
     }
     let mut buf = vec![0; CHUNK];
-    let done = Cell::new(0u64);
+    let receipt = attempt.map(Attempt::receipt).unwrap_or_default();
+    let done = Cell::new(receipt.bytes);
     let total = Cell::new(None);
     let excluded = Cell::new(0usize);
-    let (saved, skipped) = save(
+    let (saved, skipped) = save_into(
         offer.items(),
         stage,
         async |path| {
@@ -153,7 +169,20 @@ pub(super) async fn download(
         },
         async |path, entry, mut file| {
             check()?;
-            let mut source = offer.open(path, entry.size, entry.mtime);
+            let mut source = offer.open(path.clone(), entry.size, entry.mtime);
+            if let Some(attempt) = attempt {
+                (attempt.checking)(true);
+                let hash = offer
+                    .sha256(&path, entry.size, entry.mtime)
+                    .await
+                    .map_err(|e| remote_error(e, is_zh))?;
+                check()?;
+                let offset = attempt.offset(&path, entry, hash, &mut file)?;
+                source.seek(offset);
+                done.set(done.get() + offset);
+                (attempt.checking)(false);
+                progress(done.get(), total.get());
+            }
             while source.position() < entry.size {
                 let n = source
                     .read(&mut buf)
@@ -166,11 +195,23 @@ pub(super) async fn download(
                 tokio::task::yield_now().await;
             }
             file.flush()?;
+            if let Some(attempt) = attempt {
+                (attempt.checking)(true);
+                attempt
+                    .verify(&path, entry, &mut file, &mut buf, is_zh)
+                    .await?;
+                (attempt.checking)(false);
+            }
             check()
         },
         |size| {
             total.set(Some(size));
             progress(done.get(), total.get());
+        },
+        attempt,
+        || {
+            check()?;
+            Ok((done.get(), excluded.get()))
         },
     )
     .await?;
@@ -207,35 +248,65 @@ fn add_sizes(entries: &[FileEntry], total: u64) -> Result<u64> {
         })
 }
 
+#[cfg(test)]
 pub(in crate::clipfiles) async fn save(
+    items: &[FileEntry],
+    stage: &Stage,
+    list: impl AsyncFn(&[String]) -> Result<Vec<FileEntry>>,
+    fill: impl AsyncFnMut(Vec<String>, &FileEntry, File) -> Result<()>,
+    set_total: impl Fn(u64),
+) -> Result<(usize, usize)> {
+    save_into(items, stage, list, fill, set_total, None, || Ok((0, 0))).await
+}
+
+async fn save_into(
     items: &[FileEntry],
     stage: &Stage,
     list: impl AsyncFn(&[String]) -> Result<Vec<FileEntry>>,
     mut fill: impl AsyncFnMut(Vec<String>, &FileEntry, File) -> Result<()>,
     set_total: impl Fn(u64),
+    attempt: Option<&Attempt<'_>>,
+    check: impl Fn() -> Result<(u64, usize)>,
 ) -> Result<(usize, usize)> {
-    let mut saved = 0;
-    let mut skipped = 0;
+    let receipt = attempt.map(Attempt::receipt).unwrap_or_default();
+    let mut saved = receipt.saved;
+    let mut skipped = receipt.skipped;
     // Keep at most one listing in memory; a batch can contain thousands of large trees.
-    let mut total = add_sizes(items, 0)?;
+    let file_bytes = add_sizes(items, 0)?;
+    let mut total = add_sizes(items, receipt.folder_bytes)?;
+    let items = &items[receipt.processed..];
     let mut unlisted = items.iter().filter(|i| i.kind == FileKind::Dir).count();
     if unlisted == 0 {
         set_total(total);
     }
-    for root in items {
+    for (i, root) in items.iter().enumerate() {
         tokio::task::yield_now().await;
         ensure!(
             root.path.len() == 1 && valid_path(&root.path),
             "invalid offered filename"
         );
+        #[cfg(windows)]
+        let mut pins = Vec::new();
+        let open =
+            |remote: &[String], entry: &FileEntry, local: &Path, file: File| -> Result<File> {
+                if let Some(attempt) = attempt {
+                    drop(file);
+                    return attempt.open(remote, entry, local);
+                }
+                Ok(file)
+            };
         match root.kind {
-            FileKind::File => fill(root.path.clone(), root, new_file(&stage.item)?)
-                .await
-                .with_context(|| root.name().to_owned())?,
+            FileKind::File => fill(
+                root.path.clone(),
+                root,
+                open(&root.path, root, &stage.item, new_file(&stage.item)?)?,
+            )
+            .await
+            .with_context(|| root.name().to_owned())?,
             FileKind::Dir => {
                 private_dir(&stage.item)?;
                 #[cfg(windows)]
-                let mut pins = vec![super::staging::pin_dir(&stage.item)?];
+                pins.push(super::staging::pin_dir(&stage.item)?);
                 let entries = list(&root.path).await?;
                 ensure!(entries.len() <= MAX_TREE, "directory listing too large");
                 total = add_sizes(&entries, total)?;
@@ -264,9 +335,12 @@ pub(in crate::clipfiles) async fn save(
                             );
                         }
                         FileKind::File => {
-                            let file = available_name(parent, name, new_file)?;
+                            let (path, file) = available_name(parent, name, |p| {
+                                new_file(p).map(|f| (p.to_owned(), f))
+                            })?;
                             let mut remote = root.path.clone();
                             remote.extend_from_slice(&entry.path);
+                            let file = open(&remote, &entry, &path, file)?;
                             fill(remote, &entry, file)
                                 .await
                                 .with_context(|| entry.name().to_owned())?;
@@ -280,10 +354,26 @@ pub(in crate::clipfiles) async fn save(
                 continue;
             }
         }
+        let (bytes, excluded) = check()?;
+        if let Some(attempt) = attempt {
+            attempt.assemble()?;
+            check()?;
+        }
+        #[cfg(windows)]
+        drop(pins);
         stage
             .publish(root.name())
             .with_context(|| root.name().to_owned())?;
         saved += 1;
+        if let Some(attempt) = attempt {
+            attempt.published(Receipt {
+                processed: receipt.processed + i + 1,
+                saved,
+                skipped: skipped + excluded,
+                bytes,
+                folder_bytes: total - file_bytes,
+            });
+        }
     }
     Ok((saved, skipped))
 }

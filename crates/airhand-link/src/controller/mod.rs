@@ -436,6 +436,7 @@ struct Live {
     pending: Pending,
     /// 一次粘贴经中转最多传多少（服务器在版本握手里说的，见 `airhand_proto::files`）
     file_limit: Option<u64>,
+    manager_limit: Option<u64>,
 }
 
 /// Parse once at the service boundary; never try the other transport on
@@ -468,6 +469,7 @@ struct Opened {
     host_os: String,
     resume: Option<ResumeToken>,
     file_limit: Option<u64>,
+    manager_limit: Option<u64>,
     negotiation: Option<(Endpoint, direct::Punch, SocketAddr)>,
 }
 
@@ -800,6 +802,7 @@ impl ControllerService {
                     host_os,
                     resume: None,
                     file_limit: None,
+                    manager_limit: None,
                     negotiation: None,
                 });
             }
@@ -865,6 +868,7 @@ impl ControllerService {
             host_os: grant.host_os,
             resume: Some(grant.resume),
             file_limit: live.file_limit,
+            manager_limit: live.manager_limit,
             negotiation: Some((live.endpoint, live.punch, grant.observed)),
         })
     }
@@ -884,6 +888,7 @@ impl ControllerService {
             host_os,
             resume,
             file_limit,
+            manager_limit,
             negotiation,
         } = opened;
         let (peer, safety) = (link.peer, link.safety.clone());
@@ -909,7 +914,7 @@ impl ControllerService {
         );
         let terminal = session_mode == SessionMode::Terminal;
         let clipboard_mode = if session_mode == SessionMode::Files {
-            files.enable_manager();
+            files.enable_manager_for(peer, manager_limit);
             ClipboardMode::Events
         } else {
             clipboard_mode
@@ -1511,6 +1516,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
         tx,
         pending: pending.clone(),
         file_limit: sig.file_limit,
+        manager_limit: sig.manager_limit,
     });
     report(ServerState::Connected);
     info!("controller connected to the server");

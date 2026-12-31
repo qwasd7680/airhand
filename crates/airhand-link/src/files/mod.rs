@@ -15,6 +15,7 @@
 //!
 //! 会话结束时调用 [`Files::close`]：给到一半的、取到一半的都停下（之后的读都是 [`FileError::Closed`]）。
 
+mod digest;
 mod fetch;
 mod image;
 mod local;
@@ -38,7 +39,7 @@ use crate::tasks::OwnedTask;
 pub use airhand_proto::files::{MAX_FETCHES, MAX_SERVING, WINDOW};
 pub use fetch::{RemoteFile, RemoteOffer};
 pub use local::LocalFs;
-pub use manager::{FileChannel, ManagerEvent};
+pub use manager::{FileChannel, ManagerEvent, TransferPolicy, transfer_token};
 pub(crate) use send::Selection;
 pub use send::{FileSend, SendProgress, SendState};
 
@@ -231,9 +232,24 @@ impl Files {
             return None;
         }
         match msg {
-            FileMsg::Manager(msg) => {
+            FileMsg::Manager(msg, capabilities) => {
+                self.negotiate(capabilities);
                 self.deliver(ManagerEvent::Message(msg));
             }
+            FileMsg::Hash {
+                req,
+                clip,
+                path,
+                size,
+                mtime,
+            } => {
+                digest::answer(&self.0, req, clip, path, size, mtime);
+            }
+            FileMsg::Digest { req, value, error } => {
+                digest::received(&self.0, req, value, error);
+            }
+            FileMsg::Rate(rate) => self.0.receive_rate(rate),
+            FileMsg::StopHash(req) => digest::stop(&self.0, req),
             FileMsg::Offer { clip, items, png } => {
                 let offer = fetch::offered(&self.0, clip, items, png);
                 if self.0.manager.get().is_some() {

@@ -204,8 +204,35 @@ struct Edit {
     input: Entity<InputState>,
 }
 
+/// Owned only by the window's automatic reconnect. Directory edits and
+/// selections are intentionally absent: rows are re-read from both sides.
+pub(super) struct Resume {
+    host_key: String,
+    local: Folder,
+    remote: Folder,
+    queue: Queue,
+    next: u64,
+}
+
+impl Resume {
+    pub(super) fn matches(&self, key: &str) -> bool {
+        !key.is_empty() && key == self.host_key
+    }
+
+    pub(super) fn notice(&self) -> Option<String> {
+        self.queue.busy().then(|| {
+            tr(
+                "正在重新连接。确认设备身份和续传支持后，将重试未完成的传输。",
+                "Reconnecting. Transfers will resume after device and capability checks.",
+            )
+            .to_owned()
+        })
+    }
+}
+
 pub(super) struct Manager {
     client: Client,
+    events: async_channel::Receiver<Event>,
     focus: FocusHandle,
     active: Side,
     local: Pane,
@@ -216,19 +243,32 @@ pub(super) struct Manager {
 }
 
 impl Manager {
-    pub(super) fn new(channel: FileChannel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        channel: FileChannel,
+        resume: Option<Resume>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (client, events) = Client::start(channel);
-        let home = Folder::Local(file_manager::home());
-        let shares = Folder::Remote(Vec::new());
+        let (home, shares, queue, next) = match resume {
+            Some(resume) => (resume.local, resume.remote, resume.queue, resume.next),
+            None => (
+                Folder::Local(file_manager::home()),
+                Folder::Remote(Vec::new()),
+                Queue::default(),
+                0,
+            ),
+        };
         let mut this = Self {
             client,
+            events: events.clone(),
             focus: cx.focus_handle(),
             active: Side::Local,
             local: Pane::new(home.clone()),
             remote: Pane::new(shares.clone()),
             edit: None,
-            queue: Queue::default(),
-            next: 0,
+            queue,
+            next,
         };
         this.list(home, cx);
         this.list(shares, cx);
@@ -243,14 +283,30 @@ impl Manager {
                 let error = tr("文件连接已断开。", "File connection closed.").to_string();
                 this.remote.pending = None;
                 this.remote.generation = 0;
-                this.remote.error = Some(error.clone());
-                this.queue.closed(error);
+                this.remote.error = Some(error);
+                this.queue.closed();
                 this.edit = None;
                 cx.notify();
             });
         })
         .detach();
         this
+    }
+
+    pub(super) fn suspend(&mut self, host_key: String) -> Resume {
+        // A final acknowledgement can be waiting in the UI inbox when the
+        // session reports EOF. Never resubmit a job already known to be saved.
+        while let Ok(event) = self.events.try_recv() {
+            self.queue.update(event);
+        }
+        self.queue.suspend();
+        Resume {
+            host_key,
+            local: self.local.dir.clone(),
+            remote: self.remote.dir.clone(),
+            queue: std::mem::take(&mut self.queue),
+            next: self.next,
+        }
     }
 
     fn pane(&self, side: Side) -> &Pane {
@@ -304,7 +360,10 @@ impl Manager {
 
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Listed { id, entries } => self.remote.complete(id, Ok(entries)),
+            Event::Listed { id, entries } => {
+                self.remote.complete(id, Ok(entries));
+                self.restore_transfers();
+            }
             Event::Finished { id, .. }
                 if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) =>
             {
@@ -315,6 +374,7 @@ impl Manager {
                 if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) =>
             {
                 self.remote.complete(id, Err(reason));
+                self.restore_transfers();
             }
             Event::Cancelled { id } if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) => {
                 self.remote.pending = None;
@@ -329,6 +389,12 @@ impl Manager {
             }
         }
         cx.notify();
+    }
+
+    fn restore_transfers(&mut self) {
+        let client = &self.client;
+        self.queue
+            .restore(&mut self.next, |id, action| client.submit(id, action));
     }
 
     // A remote List is a FIFO request too. Putting one behind every upload
@@ -508,7 +574,7 @@ impl Manager {
                 .map(|&i| pane.rows[i].name().to_owned())
                 .collect::<Vec<_>>()
         };
-        let (action, title, count, dest) = match source {
+        let action = match source {
             Side::Local => {
                 let paths = drop.unwrap_or_else(|| {
                     item_names(&self.local)
@@ -516,41 +582,25 @@ impl Manager {
                         .map(|name| local.join(name))
                         .collect()
                 });
-                let Some(first) = paths.first().and_then(|p| p.file_name()) else {
-                    return;
-                };
-                let count = paths.len();
-                let title = first.to_string_lossy().into_owned();
-                (
-                    Action::Upload {
-                        dir: remote.clone(),
-                        paths,
-                    },
-                    title,
-                    count,
-                    self.remote.dir.clone(),
-                )
+                Action::Upload {
+                    token: file_manager::transfer_token(),
+                    dir: remote.clone(),
+                    paths,
+                }
             }
-            Side::Remote => {
-                let names = item_names(&self.remote);
-                let Some(first) = names.first() else { return };
-                let title = first.clone();
-                let count = names.len();
-                (
-                    Action::Download {
-                        dir: remote.clone(),
-                        names,
-                        dest: local.clone(),
-                    },
-                    title,
-                    count,
-                    self.local.dir.clone(),
-                )
-            }
+            Side::Remote => Action::Download {
+                token: file_manager::transfer_token(),
+                dir: remote.clone(),
+                names: item_names(&self.remote),
+                dest: local.clone(),
+            },
         };
         let id = self.id();
+        let Some(transfer) = Transfer::new(id, &action) else {
+            return;
+        };
         if self.client.submit(id, action) {
-            self.queue.push(Transfer::new(id, title, count, dest));
+            self.queue.push(transfer);
             if !external {
                 self.pane_mut(source).selected = Selection::default();
             }
@@ -571,7 +621,22 @@ fn busy() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileEntry, FileKind, Folder, Pane, Selection};
+    use super::{FileEntry, FileKind, Folder, Pane, Resume, Selection};
+
+    #[test]
+    fn resume_is_scoped_to_one_authenticated_host() {
+        let resume = Resume {
+            host_key: "computer-a".into(),
+            local: Folder::Local("local".into()),
+            remote: Folder::Remote(vec!["Downloads".into()]),
+            queue: Default::default(),
+            next: 42,
+        };
+        assert!(resume.matches("computer-a"));
+        assert!(!resume.matches("computer-b"));
+        assert!(!resume.matches(""));
+        assert!(resume.notice().is_none());
+    }
 
     #[test]
     fn ranges_and_toggles_stay_in_the_current_listing() {

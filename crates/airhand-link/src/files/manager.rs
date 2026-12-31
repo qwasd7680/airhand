@@ -2,12 +2,72 @@
 //! publish offers to an OS clipboard. Manager messages on any other session
 //! are inert, including on a desktop with clipboard sync enabled.
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
-use airhand_proto::files::{FileError, FileMsg, ManagerMsg};
+use airhand_proto::files::{FileError, FileMsg, ManagerMsg, TransferFeatures};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-use super::{FileSend, Files, LocalFs, RemoteOffer, Selection, serve};
+use super::{FileSend, Files, Inner, LocalFs, RemoteOffer, Selection, digest, serve};
+
+pub fn transfer_token() -> [u8; 16] {
+    rand::random()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferPolicy {
+    pub verified: bool,
+    pub direct: bool,
+    pub relay_limit: Option<u64>,
+    pub segment: Option<u64>,
+}
+
+/// Computed symmetrically by the two endpoints. The relay's wire_size()
+/// already accounts for the fetch ID, frame lengths and authentication tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    segment: Option<u64>,
+    batch: Option<u64>,
+}
+
+impl Limits {
+    fn agree(local: TransferFeatures, peer: TransferFeatures) -> Option<Self> {
+        // None is unbounded, whereas zero forbids file data on the relay.
+        let tighter = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            _ => a.or(b),
+        };
+        if local.version != peer.version {
+            return None;
+        }
+        let (stream, batch) = if local.auto_segment && peer.auto_segment {
+            (
+                tighter(local.stream, peer.stream),
+                tighter(local.batch, peer.batch),
+            )
+        } else {
+            // First-generation verified peers segment only when both see
+            // identical limits and a separate, larger batch allowance.
+            if local.stream != peer.stream || local.batch != peer.batch {
+                return None;
+            }
+            (local.stream, local.batch.or(local.stream))
+        };
+        if stream == Some(0) || batch == Some(0) {
+            return Some(Self {
+                segment: None,
+                batch: Some(0),
+            });
+        }
+        Some(Self {
+            segment: stream.filter(|&s| batch.is_none_or(|b| b > s)),
+            batch,
+        })
+    }
+}
 
 impl LocalFs {
     /// File manager listings and recursive uploads must show the same items.
@@ -47,10 +107,16 @@ pub enum ManagerEvent {
 pub(super) struct Inbox {
     tx: Mutex<Option<mpsc::Sender<ManagerEvent>>>,
     rx: Mutex<Option<mpsc::Receiver<ManagerEvent>>>,
+    peer: [u8; 32],
+    features: TransferFeatures,
+    negotiated: OnceLock<Option<Limits>>,
+    rate: AtomicU64,
+    pub(super) hashes: digest::Hashes,
 }
 
 impl Inbox {
     pub(super) fn close(&self) {
+        self.hashes.close();
         self.tx.lock().unwrap().take();
         self.rx.lock().unwrap().take();
     }
@@ -64,14 +130,62 @@ pub struct FileChannel {
 impl Files {
     /// Called by the two session constructors after a Files handshake and
     /// before starting the lane readers. There is no in-session upgrade.
+    #[cfg(test)]
     pub(crate) fn enable_manager(&self) {
+        self.enable_manager_with_limit(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_manager_with_limit(&self, limit: Option<u64>) {
+        self.enable_manager_for([0; 32], limit);
+    }
+
+    pub(crate) fn enable_manager_for(&self, peer: [u8; 32], batch: Option<u64>) {
         self.0.manager.get_or_init(|| {
             let (tx, rx) = mpsc::channel(8);
             Inbox {
+                peer,
+                features: TransferFeatures {
+                    version: 1,
+                    stream: self.0.limit,
+                    batch,
+                    auto_segment: true,
+                },
+                negotiated: OnceLock::new(),
+                rate: AtomicU64::new(0),
+                hashes: Default::default(),
                 tx: Mutex::new(Some(tx)),
                 rx: Mutex::new(Some(rx)),
             }
         });
+    }
+
+    /// Bind the first ordered directory request and reply to one immutable
+    /// stream geometry. An unsupported peer keeps the original wire rules.
+    pub(super) fn negotiate(&self, features: Option<TransferFeatures>) {
+        if let Some(inbox) = self.0.manager.get() {
+            inbox
+                .negotiated
+                .get_or_init(|| features.and_then(|peer| Limits::agree(inbox.features, peer)));
+        }
+    }
+
+    pub fn verified(&self) -> bool {
+        self.0.verified()
+    }
+
+    /// Never accept a peer-supplied filesystem key. The token identifies a
+    /// single submitted action, scoped to the authenticated sending identity.
+    pub fn resume_id(&self, token: [u8; 16]) -> Option<[u8; 32]> {
+        let inbox = self.0.manager.get()?;
+        self.verified().then(|| {
+            Sha256::new()
+                .chain_update(b"airhand-file-manager-v1")
+                .chain_update(inbox.peer)
+                .chain_update(token)
+                .finalize()
+                .into()
+        })
     }
 
     pub fn manager(&self) -> Option<FileChannel> {
@@ -98,7 +212,10 @@ impl Files {
         }
         self.0
             .peer
-            .send(FileMsg::Manager(msg))
+            .send(FileMsg::Manager(
+                msg,
+                self.0.manager.get().map(|inbox| inbox.features),
+            ))
             .then_some(())
             .ok_or(FileError::Busy)
     }
@@ -111,7 +228,80 @@ impl Files {
     }
 }
 
+impl Inner {
+    fn limits(&self) -> Option<Limits> {
+        *self.manager.get()?.negotiated.get()?
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        self.limits().is_some()
+    }
+
+    pub(super) fn direct_files(&self) -> bool {
+        self.transport.lock().unwrap().as_ref().is_some_and(|t| {
+            t.paths.is_lan() || t.paths.direct().is_some_and(|c| c.close_reason().is_none())
+        })
+    }
+
+    pub(super) fn segment_limit(&self) -> Option<u64> {
+        self.limits()?.segment
+    }
+
+    pub(super) fn batch_limit(&self) -> Option<u64> {
+        self.limits().map_or(self.limit, |limits| limits.batch)
+    }
+
+    pub(super) fn report_rate(&self, rate: Option<u64>) {
+        if self.verified() && !self.is_closed() {
+            let _ = self.peer.send(FileMsg::Rate(rate));
+        }
+    }
+
+    pub(super) fn receive_rate(&self, rate: Option<u64>) {
+        if self.verified()
+            && let Some(inbox) = self.manager.get()
+        {
+            inbox
+                .rate
+                .store(rate.unwrap_or_default(), Ordering::Relaxed);
+        }
+    }
+}
+
+impl RemoteOffer {
+    pub fn verified(&self) -> bool {
+        self.inner.verified()
+    }
+}
+
 impl FileChannel {
+    pub fn policy(&self) -> TransferPolicy {
+        let inner = &self.files.0;
+        TransferPolicy {
+            verified: self.files.verified(),
+            direct: inner.direct_files(),
+            relay_limit: inner.batch_limit(),
+            segment: inner.segment_limit(),
+        }
+    }
+
+    pub fn resume_id(&self, token: [u8; 16]) -> Option<[u8; 32]> {
+        self.files.resume_id(token)
+    }
+
+    pub fn closed(&self) -> bool {
+        self.files.0.is_closed()
+    }
+
+    pub fn rate(&self, upload: bool) -> Option<u64> {
+        let inner = &self.files.0;
+        if upload {
+            return serve::rate_limit(inner);
+        }
+        let bps = inner.manager.get()?.rate.load(Ordering::Relaxed);
+        (bps > 0).then_some(bps)
+    }
+
     pub fn send(&self, msg: ManagerMsg) -> Result<(), FileError> {
         self.files.send_manager(msg)
     }
@@ -136,5 +326,57 @@ impl FileChannel {
             return Err(FileError::Expired);
         }
         selection.publish(&self.files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Limits, TransferFeatures};
+
+    #[test]
+    fn auto_limits_are_symmetric_and_never_raise_the_relay_budget() {
+        let features = |stream, batch| TransferFeatures {
+            version: 1,
+            stream,
+            batch,
+            auto_segment: true,
+        };
+        for (a, b, segment, batch) in [
+            (features(None, None), features(None, None), None, None),
+            (
+                features(Some(50), None),
+                features(Some(20), None),
+                Some(20),
+                None,
+            ),
+            (
+                features(Some(50), None),
+                features(None, None),
+                Some(50),
+                None,
+            ),
+            (
+                features(Some(50), Some(90)),
+                features(Some(40), Some(70)),
+                Some(40),
+                Some(70),
+            ),
+            (
+                features(Some(50), None),
+                features(Some(40), Some(70)),
+                Some(40),
+                Some(70),
+            ),
+            (
+                features(Some(0), None),
+                features(Some(50), None),
+                None,
+                Some(0),
+            ),
+        ] {
+            let expected = Some(Limits { segment, batch });
+            assert_eq!(Limits::agree(a, b), expected);
+            assert_eq!(Limits::agree(b, a), expected);
+        }
     }
 }

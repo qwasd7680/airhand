@@ -9,7 +9,8 @@ use std::{
 };
 
 use airhand_clipboard::clipfiles::{local_name, receive};
-use airhand_link::files::{FileChannel, ManagerEvent, RemoteOffer, SendState};
+pub use airhand_link::files::transfer_token;
+use airhand_link::files::{FileChannel, ManagerEvent, RemoteOffer, SendState, TransferPolicy};
 use airhand_proto::files::{
     FileEntry, FileError, FileKind, MAX_OFFER, MAX_TREE, ManagerMsg as Msg, PAGE, valid_name,
     valid_path,
@@ -18,7 +19,7 @@ use tokio::sync::oneshot;
 
 use crate::ui::tr;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Action {
     List {
         dir: Vec<String>,
@@ -33,10 +34,12 @@ pub enum Action {
         new_name: String,
     },
     Upload {
+        token: [u8; 16],
         dir: Vec<String>,
         paths: Vec<PathBuf>,
     },
     Download {
+        token: [u8; 16],
         dir: Vec<String>,
         names: Vec<String>,
         dest: PathBuf,
@@ -45,6 +48,27 @@ pub enum Action {
 
 #[derive(Debug)]
 pub enum Event {
+    Policy {
+        verified: bool,
+        direct: bool,
+        relay_limit: Option<u64>,
+        segment: Option<u64>,
+    },
+    Checking {
+        id: u64,
+        active: bool,
+    },
+    Retrying {
+        id: u64,
+        attempt: u8,
+    },
+    Rate {
+        id: u64,
+        bytes_per_second: Option<u64>,
+    },
+    Interrupted {
+        id: u64,
+    },
     Started {
         id: u64,
     },
@@ -70,7 +94,29 @@ pub enum Event {
     },
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
+// None is an explicit user cancellation. A dropped client removes the slot
+// altogether so that a disconnect never erases the resume checkpoint.
+type Pending = Arc<Mutex<HashMap<u64, Option<oneshot::Sender<()>>>>>;
+
+impl From<TransferPolicy> for Event {
+    fn from(p: TransferPolicy) -> Self {
+        Self::Policy {
+            verified: p.verified,
+            direct: p.direct,
+            relay_limit: p.relay_limit,
+            segment: p.segment,
+        }
+    }
+}
+
+fn retry_delay(action: &Action, error: FileError, verified: bool, attempt: u8) -> Option<Duration> {
+    // Only transfers with a stable receipt can be replayed after a lost reply.
+    (verified
+        && matches!(action, Action::Upload { .. } | Action::Download { .. })
+        && matches!(error, FileError::Busy | FileError::Closed)
+        && attempt < 3)
+        .then(|| Duration::from_millis(500 << attempt))
+}
 
 pub struct Client {
     submit: mpsc::SyncSender<(u64, Action, oneshot::Receiver<()>)>,
@@ -79,7 +125,7 @@ pub struct Client {
 
 impl Client {
     pub fn start(mut channel: FileChannel) -> (Self, async_channel::Receiver<Event>) {
-        let (submit, jobs) = mpsc::sync_channel(128);
+        let (submit, jobs) = mpsc::sync_channel::<(u64, Action, oneshot::Receiver<()>)>(128);
         let (events, rx) = async_channel::unbounded();
         let pending = Pending::default();
         let live = pending.clone();
@@ -87,37 +133,115 @@ impl Client {
             .name("file-manager".into())
             .spawn(move || {
                 let mut sequence = 0u32;
-                while let Ok((id, action, cancel)) = jobs.recv() {
+                let mut previous = None;
+                loop {
+                    let policy = channel.policy();
+                    if previous != Some(policy) {
+                        let _ = events.try_send(policy.into());
+                        previous = Some(policy);
+                    }
+                    let (id, action, mut cancel) = match jobs.recv_timeout(Duration::from_secs(1)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) if !channel.closed() => continue,
+                        Err(_) => break,
+                    };
                     if events.is_closed() {
                         break;
                     }
-                    let active = || live.lock().unwrap().contains_key(&id);
+                    let active = || live.lock().unwrap().get(&id).is_some_and(Option::is_some);
                     if !active() {
+                        live.lock().unwrap().remove(&id);
                         let _ = events.try_send(Event::Cancelled { id });
                         continue;
                     }
-                    let Some(next) = sequence.checked_add(1) else {
-                        break;
+                    let mut attempt = 0;
+                    let result = loop {
+                        if !active() || channel.closed() {
+                            break Err(FileError::Closed);
+                        }
+                        let Some(next) = sequence.checked_add(1) else {
+                            return;
+                        };
+                        sequence = next;
+                        let _ = events.try_send(Event::Started { id });
+                        let job = Job {
+                            id,
+                            sequence,
+                            channel: &mut channel,
+                            events: &events,
+                            cancel,
+                        };
+                        let result = job.run(&action, active);
+                        let Err(error) = result else { break result };
+                        if !active() || channel.closed() {
+                            break result;
+                        }
+                        let Some(delay) =
+                            retry_delay(&action, error, channel.policy().verified, attempt)
+                        else {
+                            break result;
+                        };
+                        // Keep the receiver's checkpoint on transport failures.
+                        let _ = channel.send(Msg::Suspend { id: sequence });
+                        attempt += 1;
+                        let _ = events.try_send(Event::Retrying { id, attempt });
+                        let (tx, rx) = oneshot::channel();
+                        {
+                            let mut pending = live.lock().unwrap();
+                            let Some(Some(slot)) = pending.get_mut(&id) else {
+                                break result;
+                            };
+                            *slot = tx;
+                        }
+                        cancel = rx;
+                        let cancelled = channel.runtime().block_on(async {
+                            tokio::select! {
+                                _ = &mut cancel => true,
+                                _ = tokio::time::sleep(delay) => false,
+                            }
+                        });
+                        if cancelled {
+                            break result;
+                        }
                     };
-                    sequence = next;
-                    let _ = events.try_send(Event::Started { id });
-                    let job = Job {
-                        id,
-                        sequence,
-                        channel: &mut channel,
-                        events: &events,
-                        cancel,
-                    };
-                    let result = job.run(action, active);
-                    let cancelled = live.lock().unwrap().remove(&id).is_none();
+                    // The first listing negotiates features. Deliver the result
+                    // before the UI considers resubmitting suspended transfers.
+                    let policy = channel.policy();
+                    if previous != Some(policy) {
+                        let _ = events.try_send(policy.into());
+                        previous = Some(policy);
+                    }
+                    let cancelled = matches!(live.lock().unwrap().remove(&id), Some(None));
                     let event = match result {
                         Ok(event) => event,
-                        Err(reason) => {
-                            let _ = channel.send(Msg::Cancel { id: sequence });
+                        Err(error) => {
+                            let transfer =
+                                matches!(action, Action::Upload { .. } | Action::Download { .. });
+                            if transfer && !channel.closed() {
+                                let msg = if !cancelled
+                                    && channel.policy().verified
+                                    && matches!(error, FileError::Closed | FileError::Busy)
+                                {
+                                    Msg::Suspend { id: sequence }
+                                } else {
+                                    Msg::Cancel { id: sequence }
+                                };
+                                let _ = channel.send(msg);
+                            }
                             if cancelled {
+                                if let Action::Download { dest, token, .. } = &action
+                                    && let Some(key) = channel.resume_id(*token)
+                                {
+                                    receive::discard_partial(dest, key, false);
+                                }
                                 Event::Cancelled { id }
+                            } else if transfer && channel.closed() {
+                                Event::Interrupted { id }
                             } else {
-                                Event::Failed { id, reason }
+                                Event::Failed {
+                                    id,
+                                    reason: describe(error),
+                                }
                             }
                         }
                     };
@@ -136,12 +260,20 @@ impl Client {
         if live.contains_key(&id) || self.submit.try_send((id, action, rx)).is_err() {
             return false;
         }
-        live.insert(id, tx);
+        live.insert(id, Some(tx));
         true
     }
 
     pub fn cancel(&self, id: u64) {
-        self.pending.lock().unwrap().remove(&id);
+        if let Some(tx) = self
+            .pending
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .and_then(Option::take)
+        {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -163,6 +295,10 @@ struct Job<'a> {
 
 fn describe(error: FileError) -> String {
     match error {
+        FileError::Integrity => tr(
+            "SHA-256 校验失败，未保存该项目，请重新传输。",
+            "SHA-256 mismatch. The item was not saved. Transfer it again.",
+        ),
         FileError::NotFound => tr(
             "找不到项目，请刷新目录。",
             "Item missing. Refresh the folder.",
@@ -191,7 +327,10 @@ fn describe(error: FileError) -> String {
             "对方正忙或已存在同名项目。",
             "The host is busy or the name is in use.",
         ),
-        FileError::Closed => tr("文件连接已断开。", "The file session closed."),
+        FileError::Closed => tr(
+            "文件连接中断或超时，请重试。",
+            "The file connection closed or timed out. Retry the transfer.",
+        ),
         _ => tr(
             "操作失败，请检查权限、可用空间和文件名。",
             "Operation failed. Check permissions, free space and names.",
@@ -210,10 +349,17 @@ fn upload_error(remote: FileError, state: Option<SendState>) -> FileError {
 }
 
 impl Job<'_> {
-    fn run(mut self, action: Action, active: impl Fn() -> bool) -> Result<Event, String> {
+    fn run(mut self, action: &Action, active: impl Fn() -> bool) -> Result<Event, FileError> {
         use Action::*;
         let id = self.sequence;
-        let dir = match &action {
+        let policy = self.channel.policy();
+        if !policy.direct
+            && policy.relay_limit == Some(0)
+            && matches!(action, Upload { .. } | Download { .. })
+        {
+            return Err(FileError::TooLarge);
+        }
+        let dir = match action {
             List { dir }
             | Create { dir, .. }
             | Rename { dir, .. }
@@ -221,10 +367,10 @@ impl Job<'_> {
             | Download { dir, .. } => dir,
         };
         if !(dir.is_empty() && matches!(action, List { .. })) && !valid_path(dir) {
-            return Err(describe(FileError::Invalid));
+            return Err(FileError::Invalid);
         }
         let mut upload = None;
-        let request = match &action {
+        let request = match action {
             List { dir } => Msg::List {
                 id,
                 dir: dir.clone(),
@@ -250,7 +396,7 @@ impl Job<'_> {
                     || names.len() > MAX_OFFER
                     || !names.iter().all(|n| valid_name(n))
                 {
-                    return Err(describe(FileError::Invalid));
+                    return Err(FileError::Invalid);
                 }
                 Msg::Download {
                     id,
@@ -258,37 +404,56 @@ impl Job<'_> {
                     names: names.clone(),
                 }
             }
-            Upload { dir, paths } => {
-                let grant = self.channel.offer(paths, &active).map_err(describe)?;
+            Upload { dir, paths, token } => {
+                let grant = self.channel.offer(paths, &active)?;
                 let clip = grant.clip();
                 upload = Some(grant);
                 Msg::Upload {
                     id,
                     dir: dir.clone(),
                     clip,
+                    token: self.channel.policy().verified.then_some(*token),
                 }
             }
         };
         if !active() {
-            return Err(describe(FileError::Expired));
+            return Err(FileError::Expired);
         }
-        self.channel.send(request).map_err(describe)?;
+        self.channel.send(request)?;
         let mut offer = None;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         let mut last_activity = Instant::now();
         let mut last_bytes = None;
+        let mut checking = false;
+        let mut last_rate = None;
+        let mut last_policy = self.channel.policy();
+        let mut receiving = false;
         let rt = self.channel.runtime().clone();
         loop {
-            if last_activity.elapsed() > Duration::from_secs(90) {
-                return Err(tr("对方响应超时。", "The host did not respond in time.").into());
+            let timeout = Duration::from_secs(if checking { 1800 } else { 90 });
+            if last_activity.elapsed() > timeout {
+                return Err(FileError::Closed);
+            }
+            let policy = self.channel.policy();
+            if last_policy != policy {
+                let _ = self.events.try_send(policy.into());
+                last_policy = policy;
             }
             if let Some(grant) = &upload {
+                let rate = self.channel.rate(true);
+                if last_rate != rate {
+                    last_rate = rate;
+                    let _ = self.events.try_send(Event::Rate {
+                        id: self.id,
+                        bytes_per_second: rate,
+                    });
+                }
                 let p = grant.progress();
                 if let SendState::Failed(e) = p.state {
-                    return Err(describe(e));
+                    return Err(e);
                 }
-                if last_bytes != Some(p.bytes) {
+                if !receiving && last_bytes != Some(p.bytes) {
                     last_bytes = Some(p.bytes);
                     last_activity = Instant::now();
                     let _ = self.events.try_send(Event::Progress {
@@ -301,10 +466,10 @@ impl Job<'_> {
             let next = rt.block_on(async {
                 tokio::select! {
                     biased;
-                    _ = &mut self.cancel => Err(describe(FileError::Expired)),
-                    event = self.channel.recv() => event.map(Some).ok_or_else(|| describe(FileError::Closed)),
+                    _ = &mut self.cancel => Err(FileError::Expired),
+                    event = self.channel.recv() => event.map(Some).ok_or(FileError::Closed),
                     _ = tokio::time::sleep(Duration::from_millis(200)), if upload.is_some() => Ok(None),
-                    _ = tokio::time::sleep(Duration::from_secs(90)) => Err(tr("对方响应超时。", "The host did not respond in time.").into()),
+                    _ = tokio::time::sleep(timeout) => Err(FileError::Closed),
                 }
             })?;
             let msg = match next {
@@ -321,17 +486,17 @@ impl Job<'_> {
                     entries: page,
                     next,
                 } if n == id => {
-                    let List { dir } = &action else {
-                        return Err(describe(FileError::Invalid));
+                    let List { dir } = action else {
+                        return Err(FileError::Invalid);
                     };
                     if page.len() > PAGE || entries.len() + page.len() > MAX_TREE {
-                        return Err(describe(FileError::TooMany));
+                        return Err(FileError::TooMany);
                     }
                     if page
                         .iter()
                         .any(|e| !valid_entry(e) || !seen.insert(e.name().to_owned()))
                     {
-                        return Err(describe(FileError::Invalid));
+                        return Err(FileError::Invalid);
                     }
                     let previous = entries.len();
                     entries.extend(page);
@@ -342,48 +507,70 @@ impl Job<'_> {
                         });
                     };
                     if cursor as usize != entries.len() || entries.len() == previous {
-                        return Err(describe(FileError::Invalid));
+                        return Err(FileError::Invalid);
                     }
-                    self.channel
-                        .send(Msg::List {
-                            id,
-                            dir: dir.clone(),
-                            cursor,
-                        })
-                        .map_err(describe)?;
+                    self.channel.send(Msg::List {
+                        id,
+                        dir: dir.clone(),
+                        cursor,
+                    })?;
                     last_activity = Instant::now();
                 }
                 Msg::Offered { id: n, clip } if n == id => {
-                    let Download { names, dest, .. } = &action else {
-                        return Err(describe(FileError::Invalid));
+                    let Download {
+                        names, dest, token, ..
+                    } = action
+                    else {
+                        return Err(FileError::Invalid);
                     };
                     let offer = offer
                         .take()
                         .filter(|o| matches_download(o, clip, names))
-                        .ok_or_else(|| describe(FileError::Invalid))?;
+                        .ok_or(FileError::Invalid)?;
                     offer.ready();
                     let mut last = None::<Instant>;
-                    let result = receive::download_blocking(
-                        offer,
-                        dest,
-                        self.cancel,
-                        |done, total| {
-                            if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
-                                || Some(done) == total
-                            {
-                                last = Some(Instant::now());
-                                let _ = self.events.try_send(Event::Progress {
+                    let progress = |done, total| {
+                        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+                            || Some(done) == total
+                        {
+                            last = Some(Instant::now());
+                            let rate = self.channel.rate(false);
+                            if last_rate != rate {
+                                last_rate = rate;
+                                let _ = self.events.try_send(Event::Rate {
                                     id: self.id,
-                                    done,
-                                    total,
+                                    bytes_per_second: rate,
                                 });
                             }
-                        },
-                        airhand_host::i18n::is_zh(),
-                    )
-                    .map_err(|e| format!("{e:#}"))?;
+                            let _ = self.events.try_send(Event::Progress {
+                                id: self.id,
+                                done,
+                                total,
+                            });
+                        }
+                    };
+                    let zh = airhand_host::i18n::is_zh();
+                    let result = if let Some(key) = self.channel.resume_id(*token) {
+                        receive::save_resumable(
+                            offer,
+                            dest,
+                            self.cancel,
+                            progress,
+                            Some(zh),
+                            key,
+                            |active| {
+                                let _ = self.events.try_send(Event::Checking {
+                                    id: self.id,
+                                    active,
+                                });
+                            },
+                        )
+                    } else {
+                        receive::download_blocking(offer, dest, self.cancel, progress, zh)
+                    }
+                    .map_err(|e| receive::file_error(&e))?;
                     let Some((_, skipped)) = result else {
-                        return Err(describe(FileError::Expired));
+                        return Err(FileError::Expired);
                     };
                     let _ = self.channel.send(Msg::Finish { id });
                     return Ok(Event::Finished {
@@ -391,7 +578,23 @@ impl Job<'_> {
                         skipped: skipped as u32,
                     });
                 }
-                Msg::Progress { id: n, .. } if n == id && upload.is_some() => {
+                Msg::Checking { id: n, active } if n == id && upload.is_some() => {
+                    checking = active;
+                    last_activity = Instant::now();
+                    let _ = self.events.try_send(Event::Checking {
+                        id: self.id,
+                        active,
+                    });
+                }
+                Msg::Progress { id: n, done, total } if n == id && upload.is_some() => {
+                    if self.channel.policy().verified {
+                        receiving = true;
+                        let _ = self.events.try_send(Event::Progress {
+                            id: self.id,
+                            done,
+                            total,
+                        });
+                    }
                     last_activity = Instant::now();
                 }
                 Msg::Done {
@@ -401,10 +604,10 @@ impl Job<'_> {
                 } if n == id => {
                     if let Some(e) = error {
                         let state = upload.as_ref().map(|grant| grant.progress().state);
-                        return Err(describe(upload_error(e, state)));
+                        return Err(upload_error(e, state));
                     }
                     if matches!(action, List { .. } | Download { .. }) {
-                        return Err(describe(FileError::Invalid));
+                        return Err(FileError::Invalid);
                     }
                     return Ok(Event::Finished {
                         id: self.id,
@@ -497,6 +700,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_confirmed_idempotent_transfers_retry_with_bounded_backoff() {
+        let upload = Action::Upload {
+            paths: vec![],
+            dir: vec![],
+            token: [1; 16],
+        };
+        let rename = Action::Rename {
+            dir: vec![],
+            name: "a".into(),
+            new_name: "b".into(),
+        };
+        for error in [FileError::Busy, FileError::Closed] {
+            assert!(retry_delay(&rename, error, true, 0).is_none());
+            assert!(retry_delay(&upload, error, false, 0).is_none());
+            for (n, ms) in [500, 1000, 2000].into_iter().enumerate() {
+                assert_eq!(
+                    retry_delay(&upload, error, true, n as u8),
+                    Some(Duration::from_millis(ms))
+                );
+            }
+            assert!(retry_delay(&upload, error, true, 3).is_none());
+        }
+        for e in [
+            FileError::Integrity,
+            FileError::TooLarge,
+            FileError::Denied,
+            FileError::Changed,
+            FileError::Expired,
+        ] {
+            assert!(retry_delay(&upload, e, true, 0).is_none());
+        }
+    }
+
+    #[test]
     fn remote_io_failure_keeps_the_upload_limit_reason() {
         let failed = Some(SendState::Failed(FileError::TooLarge));
         assert_eq!(upload_error(FileError::Io, failed), FileError::TooLarge);
@@ -547,10 +784,7 @@ mod tests {
             first.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert!(matches!(
-            second.try_recv(),
-            Err(oneshot::error::TryRecvError::Closed)
-        ));
+        assert_eq!(second.try_recv(), Ok(()));
         drop(client);
         assert!(matches!(
             first.try_recv(),

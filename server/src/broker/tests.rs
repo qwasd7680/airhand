@@ -2248,6 +2248,174 @@ async fn check_file_round_trip(desktop: bool) {
     drop(session);
 }
 
+/// Exercise the real encrypted control, bulk and file lanes, including the
+/// first requests sent before a video frame (a file session never has one).
+#[tokio::test]
+async fn file_manager_round_trip_never_enters_the_clipboard() {
+    use airhand_link::files::{FileChannel, LocalFs, ManagerEvent};
+    use airhand_proto::files::{FileError, ManagerMsg as Msg};
+    use airhand_proto::handshake::SessionMode;
+    struct FileGate(Identity);
+    impl Gate for FileGate {
+        fn identity(&self) -> Identity {
+            self.0.clone()
+        }
+        fn is_known(&self, _: &PublicKey) -> bool {
+            true
+        }
+        fn file_manager(&self) -> bool {
+            true
+        }
+    }
+    struct Ui;
+    impl SessionUi for Ui {
+        fn packet(&self, _: Vec<u8>) -> Result<(), UiClosed> {
+            panic!("unexpected media")
+        }
+        fn event(&self, event: SessionEvent) -> Result<(), UiClosed> {
+            assert!(!matches!(event, SessionEvent::ClipboardFiles { .. }));
+            Ok(())
+        }
+    }
+    async fn recv(channel: &mut FileChannel) -> ManagerEvent {
+        timeout(Duration::from_secs(5), channel.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let (_broker, cfg) = start().await;
+    let (mut host, id) = register(&cfg, None).await;
+    let svc = ControllerService::start(
+        Arc::new(cfg),
+        tokio::runtime::Handle::current(),
+        Arc::new(|_| {}),
+        Arc::new(|_| {}),
+        Identity::generate(),
+    );
+    let code = id.code.to_string();
+    let connecting = async {
+        loop {
+            let opts = ConnectOptions {
+                mode: SessionMode::Files,
+                audio: false,
+                ..Default::default()
+            };
+            match svc
+                .connect(&code, opts, Arc::new(Ui), ClipboardMode::Events)
+                .await
+            {
+                Err(Problem::NotConnected) => tokio::time::sleep(Duration::from_millis(20)).await,
+                r => break r.unwrap(),
+            }
+        }
+    };
+    let (router, _router) = Router::start(&host.conn);
+    let accepting = async {
+        let msg = next(&mut host).await;
+        let (inc, kick) = incoming(&host, &router, id.code, msg);
+        let (mut s, admitted) = HostStreams::open(&inc, 2, 16, &FileGate(Identity::generate()))
+            .await
+            .unwrap();
+        assert_eq!(admitted.mode, SessionMode::Files);
+        s.incoming.confirmation().await.unwrap();
+        (s, kick)
+    };
+    let (info, (session, _kick)) = tokio::join!(connecting, accepting);
+    let mut client = svc.file_manager(info.sid).unwrap();
+    assert!(svc.file_manager(info.sid).is_none());
+    let files = session.files.as_ref().unwrap();
+    let mut remote = files.manager().unwrap();
+    let dir = vec!["Downloads".to_owned()];
+    let msg = Msg::List {
+        id: 1,
+        dir: dir.clone(),
+        cursor: 0,
+    };
+    client.send(msg.clone()).unwrap();
+    assert!(matches!(recv(&mut remote).await, ManagerEvent::Message(m) if m == msg));
+    remote
+        .send(Msg::Listing {
+            id: 1,
+            entries: vec![],
+            next: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        recv(&mut client).await,
+        ManagerEvent::Message(Msg::Listing { id: 1, .. })
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("文件.txt");
+    std::fs::write(&path, b"abc").unwrap();
+    let grant = client.offer(std::slice::from_ref(&path), || true).unwrap();
+    client
+        .send(Msg::Upload {
+            id: 2,
+            dir,
+            clip: grant.clip(),
+        })
+        .unwrap();
+    let ManagerEvent::Offer(upload) = recv(&mut remote).await else {
+        panic!()
+    };
+    assert!(
+        matches!(recv(&mut remote).await, ManagerEvent::Message(Msg::Upload{id:2, clip,..}) if clip == upload.clip())
+    );
+    let entry = &upload.items()[0];
+    let mut data = [0; 3];
+    upload
+        .open(entry.path.clone(), entry.size, entry.mtime)
+        .read(&mut data)
+        .await
+        .unwrap();
+    assert_eq!(&data, b"abc");
+    remote
+        .send(Msg::Done {
+            id: 2,
+            error: None,
+            skipped: 0,
+        })
+        .unwrap();
+    assert!(matches!(
+        recv(&mut client).await,
+        ManagerEvent::Message(Msg::Done { id: 2, .. })
+    ));
+    drop(grant);
+    client
+        .send(Msg::Download {
+            id: 3,
+            dir: vec!["Downloads".into()],
+            names: vec!["文件.txt".into()],
+        })
+        .unwrap();
+    assert!(matches!(
+        recv(&mut remote).await,
+        ManagerEvent::Message(Msg::Download { id: 3, .. })
+    ));
+    let clip = files.offer(Arc::new(LocalFs::new(&[path]))).unwrap();
+    remote.send(Msg::Offered { id: 3, clip }).unwrap();
+    let ManagerEvent::Offer(download) = recv(&mut client).await else {
+        panic!()
+    };
+    assert!(matches!(
+        recv(&mut client).await,
+        ManagerEvent::Message(Msg::Offered { id: 3, .. })
+    ));
+    assert!(svc.remote_files(info.sid, clip).is_err());
+    data.fill(0);
+    let mut read = download.open(entry.path.clone(), entry.size, entry.mtime);
+    assert_eq!(read.read(&mut data).await, Ok(3));
+    assert_eq!(&data, b"abc");
+    client.send(Msg::Finish { id: 3 }).unwrap();
+    assert!(matches!(
+        recv(&mut remote).await,
+        ManagerEvent::Message(Msg::Finish { id: 3 })
+    ));
+    files.revoke_offer(clip);
+    let mut read = download.open(entry.path.clone(), entry.size, entry.mtime);
+    assert_eq!(read.read(&mut data).await, Err(FileError::Expired));
+}
+
 /// 新分配的控制码按来源限量；取回自己原来的控制码不算
 #[tokio::test]
 async fn new_codes_are_limited_per_network() {

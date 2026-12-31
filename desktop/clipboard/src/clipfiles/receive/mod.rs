@@ -14,6 +14,8 @@ use super::macos::staging;
 #[path = "windows.rs"]
 mod staging;
 pub(super) mod transfer;
+pub use staging::rename_exclusive;
+pub use transfer::upload_component;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -102,7 +104,20 @@ impl Worker {
                         storage,
                         &dest,
                         rx,
-                        async |stage| transfer::download(&offer, stage, &progress, is_zh).await,
+                        async |stage| {
+                            transfer::download(
+                                &offer,
+                                stage,
+                                |done, total| {
+                                    let mut p = progress.lock().unwrap();
+                                    p.done = done;
+                                    p.total = total;
+                                },
+                                is_zh,
+                                false,
+                            )
+                            .await
+                        },
                     )
                     .await
                 });
@@ -175,6 +190,72 @@ pub fn start(offer: RemoteOffer, dest: PathBuf, is_zh: bool) -> io::Result<Job> 
         let job = worker.job();
         *slot = Some(worker);
         Ok(job)
+    }
+}
+
+/// An authenticated file session supplies a validated destination. In a
+/// Windows service the caller impersonates the signed-in user on this thread.
+/// Never move disk operations to a pool or consult the service's profile.
+pub fn save_blocking(
+    offer: RemoteOffer,
+    dest: &Path,
+    cancel: oneshot::Receiver<()>,
+    progress: impl FnMut(u64, Option<u64>),
+) -> anyhow::Result<Option<(usize, usize)>> {
+    save_session(offer, dest, cancel, progress, None)
+}
+
+/// Controller-side download, including the same profile protection used by
+/// the clipboard picker. Runs off the foreground and transport executors.
+pub fn download_blocking(
+    offer: RemoteOffer,
+    dest: &Path,
+    cancel: oneshot::Receiver<()>,
+    progress: impl FnMut(u64, Option<u64>),
+    is_zh: bool,
+) -> anyhow::Result<Option<(usize, usize)>> {
+    save_session(offer, dest, cancel, progress, Some(is_zh))
+}
+
+fn save_session(
+    offer: RemoteOffer,
+    dest: &Path,
+    cancel: oneshot::Receiver<()>,
+    progress: impl FnMut(u64, Option<u64>),
+    controller: Option<bool>,
+) -> anyhow::Result<Option<(usize, usize)>> {
+    anyhow::ensure!(
+        offer.is_current() && !offer.items().is_empty() && offer.image().is_none(),
+        "invalid file offer"
+    );
+    let progress = std::cell::RefCell::new(progress);
+    let save = async |stage: &staging::Stage| {
+        transfer::download(
+            &offer,
+            stage,
+            |done, total| progress.borrow_mut()(done, total),
+            controller.unwrap_or(false),
+            controller.is_none(),
+        )
+        .await
+    };
+    #[cfg(windows)]
+    if controller.is_some() {
+        offer
+            .runtime()
+            .block_on(staging::receive(dest, cancel, save))
+    } else {
+        offer
+            .runtime()
+            .block_on(staging::receive_at(None, dest, cancel, save))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let paths = airhand_paths::DesktopPaths::for_user()?;
+        let storage = staging::Storage::new(&paths, std::env::current_exe().ok());
+        offer
+            .runtime()
+            .block_on(staging::receive(&storage, dest, cancel, save))
     }
 }
 

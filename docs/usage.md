@@ -352,7 +352,7 @@ Uninstall the app in the system: the settings, saved devices and this phone's co
 
 ## Controller
 
-In the native desktop app, enter the other device’s six-digit control code under **Quick connect**, select **Control** and click **Connect** or press Enter. For an existing device, select it under **My devices**. Other actions include **View only**, [Extend display](#wireless-second-display), [Remote app](#remote-app) and [Terminal](#remote-terminal). Each session opens in its own window. Closing the session window disconnects that session, not sessions on other devices. A [detached terminal](#remote-terminal) can keep running.
+In the native desktop app, enter the other device’s six-digit control code under **Quick connect**, select **Control** and click **Connect** or press Enter. For an existing device, select it under **My devices**. Other actions include **View only**, [Files](#file-manager), [Extend display](#wireless-second-display), [Remote app](#remote-app) and [Terminal](#remote-terminal). Each session opens in its own window. Closing the session window disconnects that session, not sessions on other devices. A [detached terminal](#remote-terminal) can keep running.
 
 To view multiple monitors on one device, use the [display controls](#multiple-displays) in its session window.
 
@@ -537,6 +537,19 @@ In the browser, choose a monitor or **Show all displays at once** in the display
 With clipboard sync on, take a screenshot **to the clipboard** or use **Copy image** after connecting. Between desktop apps (Windows, macOS and Linux/X11), the image transfers as soon as you copy it. Once it arrives, paste it directly into a chat, document or image editor. Copying a PNG in a file manager still copies **the file**, not its pixels.
 
 Images are sent as lossless PNGs (up to 32 MiB encoded, 16,384 pixels per side and 64 MiB of RGBA pixels). The relay's file limit also applies when there is no direct connection. For larger images, save and copy the file instead. The web console and phones receive `clipboard.png` as a file rather than syncing a bitmap.
+
+### File manager
+
+Use a Windows or macOS desktop build with file manager support on both computers. Choose **Files** in **Quick connect** or **My devices**. From a desktop session, choose **Files → Open file manager**. Pair when prompted. The file window uses a separate connection without desktop video, audio or clipboard sync.
+
+1. Browse the local computer on the left and the remote computer on the right. Double-click a folder to open it or use the up arrow to go back. Open a shared folder before transferring anything. The list of shared folders itself is read-only.
+2. Open the source and destination folders. Select one or more items and choose **Upload** or **Download**. You can also drag between panes or drop files from Explorer or Finder into the right pane. Each queued transfer keeps the destination selected at submission.
+3. Use the folder-plus button to create a folder or select one item and use the pencil to rename it. Renames never replace existing items. Transfers give conflicting names a numbered suffix.
+4. The queue runs in order and shows progress, speed, estimated time remaining and a cancel button. Cancelling removes the unfinished item and preserves completed top-level items. After a disconnect, refresh and check both folders before retrying. Pending writes do not replay automatically.
+
+**Host permissions**. Under **Share this device → Access & privacy**, turn off **Allow file manager** (on by default) to end file sessions and block new ones. Clipboard transfers have a separate switch. **Allow viewing only** also blocks file sessions. The Windows service uses the signed-in user's permissions. macOS may ask for access to individual folders.
+
+Remote browsing is limited to accessible Desktop, Downloads, Documents, Pictures, Music, Movies and Videos directories in the signed-in user’s home. Hidden items, links and redirected folders may be unavailable. The relay limit applies per batch (50 MiB by default). Direct transfers are exempt from that limit.
 
 ### Copying and pasting files
 

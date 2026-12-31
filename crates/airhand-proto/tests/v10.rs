@@ -217,7 +217,8 @@ fn signal_and_handshake_layout() {
         "82058103",
     );
     assert!(framing::decode_known::<SessionMode>(&[0x82, 5, 0x81, 4]).is_err());
-    assert!(framing::decode_known::<SessionMode>(&[0x82, 6, 0x80]).is_err());
+    golden(SessionMode::Files, "820680");
+    assert!(framing::decode_known::<SessionMode>(&[0x82, 7, 0x80]).is_err());
     assert!(framing::decode_known::<SessionMode>(&[0x82, 4, 0x81, 0x82, 1, 1]).is_err());
     golden(
         ControllerIntro {

@@ -519,7 +519,9 @@ impl Remote {
         {
             self.tools.receiving = false;
         }
-        if let Some(c) = &self.connection {
+        if self.launch.mode != ConnectionMode::Files
+            && let Some(c) = &self.connection
+        {
             c.sync_clipboard(false);
         }
     }

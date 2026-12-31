@@ -882,6 +882,12 @@ impl ControllerService {
             file_streams,
         );
         let terminal = session_mode == SessionMode::Terminal;
+        let clipboard_mode = if session_mode == SessionMode::Files {
+            files.enable_manager();
+            ClipboardMode::Events
+        } else {
+            clipboard_mode
+        };
         let view_only = session_mode == SessionMode::ViewOnly;
         tx.set_view_only(view_only);
         files.set_paused(view_only);
@@ -974,6 +980,17 @@ impl ControllerService {
             host_key: secure::hex(&peer),
             safety,
         })
+    }
+
+    /// Take the single consumer for an authenticated, file-only session.
+    pub fn file_manager(&self, sid: u32) -> Option<crate::files::FileChannel> {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&sid)?
+            .files
+            .manager()
     }
 
     /// 执行界面的命令

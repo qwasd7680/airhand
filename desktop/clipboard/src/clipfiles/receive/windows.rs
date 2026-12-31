@@ -47,18 +47,18 @@ impl Stage {
         if airhand_paths::is_link(&meta) || !(meta.is_file() || meta.is_dir()) {
             return Err(io::Error::other("receive staging item was replaced"));
         }
-        let from = HSTRING::from(self.item.as_os_str());
-        available_name(&self.dest, name, |path| {
-            let to = HSTRING::from(path.as_os_str());
-            // SAFETY: both strings are live. MoveFileW never replaces existing files.
-            match unsafe { MoveFileW(&from, &to) } {
-                Ok(()) => Ok(()),
-                Err(_) if path.symlink_metadata().is_ok() => {
-                    Err(io::ErrorKind::AlreadyExists.into())
-                }
-                Err(e) => Err(e.into()),
-            }
-        })
+        available_name(&self.dest, name, |path| rename_exclusive(&self.item, path))
+    }
+}
+
+pub fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    let src = HSTRING::from(from.as_os_str());
+    let dst = HSTRING::from(to.as_os_str());
+    // SAFETY: both strings are live. MoveFileW never replaces existing files.
+    match unsafe { MoveFileW(&src, &dst) } {
+        Ok(()) => Ok(()),
+        Err(_) if to.symlink_metadata().is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -69,11 +69,11 @@ pub(super) async fn receive<T>(
 ) -> Result<Option<T>> {
     let paths = airhand_paths::DesktopPaths::for_user()?;
     let data = paths.controller.parent().unwrap_or(&paths.controller);
-    receive_at(data, dest, cancel, download).await
+    receive_at(Some(data), dest, cancel, download).await
 }
 
-async fn receive_at<T>(
-    data: &Path,
+pub(super) async fn receive_at<T>(
+    data: Option<&Path>,
     dest: &Path,
     cancel: oneshot::Receiver<()>,
     download: impl AsyncFnOnce(&Stage) -> Result<T>,
@@ -81,7 +81,7 @@ async fn receive_at<T>(
     let _pin = pin_dir(dest)?;
     let dest = dest.canonicalize()?;
     ensure!(
-        !data.canonicalize().is_ok_and(|root| dest.starts_with(root))
+        !data.is_some_and(|data| data.canonicalize().is_ok_and(|root| dest.starts_with(root)))
             && !dest.ancestors().any(|p| p
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with(PREFIX))),
@@ -141,7 +141,7 @@ mod tests {
         ];
         let total = Cell::new(None);
         let (_tx, rx) = oneshot::channel();
-        let result = receive_at(profile.path(), out, rx, async |stage| {
+        let result = receive_at(Some(profile.path()), out, rx, async |stage| {
             save(
                 &items,
                 stage,
@@ -207,7 +207,7 @@ mod tests {
             vec!["interrupted"],
         ] {
             let (_tx, rx) = oneshot::channel();
-            let result = receive_at(profile.path(), out, rx, async |stage| {
+            let result = receive_at(Some(profile.path()), out, rx, async |stage| {
                 save(
                     &[entry(&["folder"], FileKind::Dir, 0)],
                     stage,
@@ -235,7 +235,7 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             let mut job = Job(Control::new(tx));
             let (started, wait) = oneshot::channel();
-            let download = receive_at(profile.path(), dest.path(), rx, async |stage| {
+            let download = receive_at(Some(profile.path()), dest.path(), rx, async |stage| {
                 fs::write(&stage.item, b"done")?;
                 stage.publish("finished")?;
                 fs::write(&stage.item, b"partial")?;
@@ -268,7 +268,7 @@ mod tests {
             fs::create_dir(&path).unwrap();
             let (_tx, rx) = oneshot::channel();
             assert!(
-                receive_at(profile.path(), &path, rx, async |_| Ok(()))
+                receive_at(Some(profile.path()), &path, rx, async |_| Ok(()))
                     .await
                     .is_err()
             );

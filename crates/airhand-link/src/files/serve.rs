@@ -131,6 +131,11 @@ pub(super) fn offer(
         Source::Local(provider) => provider.items(),
         Source::Forward(copy) => copy.items().to_vec(),
     };
+    if inner.manager.get().is_some()
+        && (items.len() > MAX_OFFER || encoded_len(&items) > airhand_proto::MAX_BULK_MSG / 2)
+    {
+        return None;
+    }
     items.truncate(MAX_OFFER);
     // 公告是一条大块通道上的消息：太长的（成千上万个很长的名字）去掉后面的
     let budget = airhand_proto::MAX_BULK_MSG / 2;
@@ -171,11 +176,11 @@ pub(super) fn offer(
     };
     debug!(clip, items = items.len(), "offering clipboard files");
     let message = FileMsg::Offer { clip, items, png };
-    if let Some(tracking) = tracking {
+    if tracking.is_some() || inner.manager.get().is_some() {
         // A deferred retry could overwrite another copy after cancellation.
         // The picker can report a full queue and let the user explicitly retry.
         if !inner.peer.send(message) {
-            cancel_send(inner, &tracking);
+            revoke_clip(inner, clip);
             return None;
         }
     } else {
@@ -226,6 +231,17 @@ fn revoke_send(inner: &Inner, local: &mut Local, expected: Option<&Tracking>) {
     }) else {
         return;
     };
+    remove_offer(inner, local, index);
+}
+
+pub(super) fn revoke_clip(inner: &Inner, clip: u32) {
+    let mut local = inner.local.lock().unwrap();
+    if let Some(index) = local.offers.iter().position(|o| o.clip == clip) {
+        remove_offer(inner, &mut local, index);
+    }
+}
+
+fn remove_offer(inner: &Inner, local: &mut Local, index: usize) {
     let offer = local.offers.remove(index).unwrap();
     offer.revoke();
     inner.pending.send_if_modified(|pending| {

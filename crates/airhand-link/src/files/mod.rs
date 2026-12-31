@@ -18,6 +18,7 @@
 mod fetch;
 mod image;
 mod local;
+mod manager;
 mod send;
 mod serve;
 
@@ -37,6 +38,7 @@ use crate::tasks::OwnedTask;
 pub use airhand_proto::files::{MAX_FETCHES, MAX_SERVING, WINDOW};
 pub use fetch::{RemoteFile, RemoteOffer};
 pub use local::LocalFs;
+pub use manager::{FileChannel, ManagerEvent};
 pub(crate) use send::Selection;
 pub use send::{FileSend, SendProgress, SendState};
 
@@ -113,6 +115,7 @@ pub(crate) struct Inner {
     notices: Mutex<Option<mpsc::UnboundedSender<FileNotice>>>,
     closed: watch::Sender<bool>,
     blocked: AtomicU8,
+    manager: std::sync::OnceLock<manager::Inbox>,
 }
 
 impl Files {
@@ -140,6 +143,7 @@ impl Files {
             notices: Mutex::default(),
             closed: watch::Sender::new(false),
             blocked: AtomicU8::new(0),
+            manager: Default::default(),
         });
         // The session owner can be aborted before its normal teardown path
         // (including before the first poll). The receiver owns that lifetime.
@@ -227,8 +231,15 @@ impl Files {
             return None;
         }
         match msg {
+            FileMsg::Manager(msg) => {
+                self.deliver(ManagerEvent::Message(msg));
+            }
             FileMsg::Offer { clip, items, png } => {
                 let offer = fetch::offered(&self.0, clip, items, png);
+                if self.0.manager.get().is_some() {
+                    self.deliver(ManagerEvent::Offer(offer));
+                    return None;
+                }
                 if !offer.items().is_empty() {
                     serve::supersede_pending(&self.0);
                 }
@@ -317,6 +328,9 @@ impl Files {
             return;
         }
         self.0.transport.lock().unwrap().take();
+        if let Some(inbox) = self.0.manager.get() {
+            inbox.close();
+        }
         self.reset();
         self.0.peer.close();
     }

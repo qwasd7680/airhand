@@ -524,6 +524,9 @@ impl HostStreams {
             })
             .unzip();
         if let Some(files) = &files {
+            if admitted.mode == SessionMode::Files {
+                files.enable_manager();
+            }
             files.set_paused(admitted.mode == SessionMode::ViewOnly);
         }
         let policy = r.intro.route;

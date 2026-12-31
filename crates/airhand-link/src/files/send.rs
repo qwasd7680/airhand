@@ -33,10 +33,20 @@ pub struct SendProgress {
 /// regardless of later copies, even if the clipboard itself still exists.
 pub struct FileSend {
     inner: Weak<Inner>,
+    clip: u32,
+    skipped: u32,
     tracking: Tracking,
 }
 
 impl FileSend {
+    pub fn skipped(&self) -> u32 {
+        self.skipped
+    }
+
+    pub fn clip(&self) -> u32 {
+        self.clip
+    }
+
     pub fn progress(&self) -> SendProgress {
         self.tracking.lock().unwrap().progress
     }
@@ -110,15 +120,36 @@ pub(crate) struct Selection {
     source: LocalFs,
     directories: HashMap<Vec<String>, Vec<FileEntry>>,
     total: u64,
+    skipped: u32,
 }
 
 impl Selection {
     pub(crate) fn prepare(paths: &[PathBuf], active: impl Fn() -> bool) -> Result<Self, FileError> {
+        Self::snapshot(paths, active, false)
+    }
+
+    pub(super) fn snapshot(
+        paths: &[PathBuf],
+        active: impl Fn() -> bool,
+        manager: bool,
+    ) -> Result<Self, FileError> {
         if !active() {
             return Err(FileError::Expired);
         }
         if paths.len() > MAX_OFFER {
             return Err(FileError::TooMany);
+        }
+        if manager {
+            for p in paths {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or(FileError::Invalid)?;
+                let meta = p.symlink_metadata().map_err(|_| FileError::NotFound)?;
+                if !LocalFs::visible(name, &meta) {
+                    return Err(FileError::Denied);
+                }
+            }
         }
         let source = LocalFs::new(paths);
         let mut items = source.items();
@@ -133,6 +164,7 @@ impl Selection {
         let mut pending = vec![Vec::<String>::new()];
         let mut total = 0u64;
         let mut count = 0;
+        let mut skipped = 0u32;
         let mut budget = 32 * 1024 * 1024usize;
         while let Some(path) = pending.pop() {
             if !active() {
@@ -141,7 +173,13 @@ impl Selection {
             let entries = if path.is_empty() {
                 std::mem::take(&mut items)
             } else {
-                source.read_dir(&path)?
+                source.children(&path, |name, meta| {
+                    let keep = !manager || LocalFs::visible(name, meta);
+                    if !keep {
+                        skipped = skipped.saturating_add(1);
+                    }
+                    keep
+                })?
             };
             count += entries.len();
             if count > MAX_TREE {
@@ -172,6 +210,7 @@ impl Selection {
             source,
             directories,
             total,
+            skipped,
         })
     }
 
@@ -185,7 +224,8 @@ impl Selection {
             prefixes: HashMap::new(),
             active: 0,
         }));
-        serve::offer(
+        let skipped = self.skipped;
+        let clip = serve::offer(
             &files.0,
             serve::Source::Local(Arc::new(self)),
             false,
@@ -202,7 +242,9 @@ impl Selection {
         // it as a new remote copy which would withdraw this very send.
         super::fetch::cleared(&files.0);
         Ok(FileSend {
+            skipped,
             inner: Arc::downgrade(&files.0),
+            clip,
             tracking,
         })
     }

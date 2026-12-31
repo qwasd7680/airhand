@@ -613,6 +613,31 @@ async fn blocking_reads_from_a_platform_thread() {
 }
 
 #[tokio::test]
+async fn manager_filters_hidden_entries_before_announcement_and_quota() {
+    let temp = Temp::new("manager-visibility");
+    let folder = temp.0.join("project");
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    std::fs::write(folder.join(".git/private"), b"history").unwrap();
+    std::fs::write(folder.join(".env"), b"private").unwrap();
+    std::fs::write(folder.join("readme"), b"ok").unwrap();
+    let mut pair = pair(Some(2)).await;
+    assert!(pair.giver.manager().is_none());
+    pair.giver.enable_manager();
+    let channel = pair.giver.manager().unwrap();
+    let grant = channel.offer(&[folder], || true).unwrap();
+    let offer = next_offer(&mut pair).await;
+    assert_eq!(grant.skipped(), 2);
+    assert_eq!(grant.progress().total, Some(2));
+    let listed = offer.list(&p(&["project"]), true).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name(), "readme");
+    let mut reader = offer.open(p(&["project", "readme"]), 2, None);
+    assert_eq!(read_all(&mut reader).await.unwrap(), b"ok");
+    let mut reader = offer.open(p(&["project", ".env"]), 7, None);
+    assert!(read_all(&mut reader).await.is_err());
+}
+
+#[tokio::test]
 async fn picked_files_wait_for_paste_and_count_only_unique_content() {
     let temp = Temp::new("selected");
     let dir = temp.0.join("文档");

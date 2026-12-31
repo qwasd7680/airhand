@@ -28,6 +28,16 @@ struct Job {
     meter: Meter,
 }
 
+impl Transfers {
+    fn busy(&self, host: Option<Platform>) -> bool {
+        self.pending.is_some()
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| !job.status(host).finished)
+    }
+}
+
 #[derive(Default)]
 struct Meter {
     last: Option<(Instant, u64)>,
@@ -293,12 +303,69 @@ impl Remote {
         self.sid() == Some(sid) && self.files_available() && self.syncing()
     }
 
+    fn open_manager(&self, sid: u32, cx: &mut Context<Self>) {
+        if self.sid() != Some(sid)
+            || self.dock.panel != Some(Panel::Files)
+            || !self.files_available()
+            || self.tools.files.busy(self.platform)
+        {
+            return;
+        }
+        let device = self.launch.device.clone();
+        let mode = ConnectionMode::Files;
+        let launch = SessionLaunch {
+            session: mode
+                .session_defaults(&device, self.workspace.read(cx).profile.session_defaults),
+            view: Vec::new(),
+            route: self.launch.route,
+            extension_override: None,
+            device,
+            mode,
+        };
+        let task =
+            crate::sessions::launch(launch, self.controller.clone(), self.workspace.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.sid() == Some(sid) {
+                        this.notice = Some(format!(
+                            "{} {error:#}",
+                            tr("无法打开文件管理器。", "Could not open the file manager.")
+                        ));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(in crate::remote) fn files_panel(&mut self, sid: u32, cx: &mut Context<Self>) -> Div {
         let mut panel = column().w_full().flex_none().gap_2();
+        // Opening another Airhand window ends clipboard sharing. Do not
+        // interrupt an in-progress quick transfer to show the file manager.
+        if !self.tools.files.busy(self.platform) {
+            panel = panel
+                .child(
+                    command(
+                        cx,
+                        "open-file-manager",
+                        "folder-open",
+                        tr("打开文件管理器", "Open file manager"),
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if w.is_window_active() {
+                            this.open_manager(sid, cx);
+                        }
+                    })),
+                )
+                .child(divider());
+        }
         if !self.syncing() {
             return panel.child(caption(tr(
-                "传文件需要开启同步。开启后也会双向同步新复制的文字和图片。",
-                "File transfer needs clipboard sync. This also shares newly copied text and images both ways.",
+                "文件管理器可直接收发。若要在此窗口复制粘贴，请开启同步，双方新复制的文字和图片也会同步。",
+                "The file manager works without clipboard sync. Enable sync for quick transfers, including newly copied text and images.",
             ))).child(self.clipboard_switch(sid, cx));
         }
         // A still desktop may not deliver a frame while the transfer runs.
@@ -422,13 +489,7 @@ impl Remote {
     ) {
         if self.dock.panel != Some(Panel::Files)
             || !self.transfer_allowed(sid)
-            || self.tools.files.pending.is_some()
-            || self
-                .tools
-                .files
-                .job
-                .as_ref()
-                .is_some_and(|j| !j.status(self.platform).finished)
+            || self.tools.files.busy(self.platform)
         {
             return;
         }

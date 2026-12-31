@@ -2,20 +2,20 @@
 //! relative to the offered folder.
 //! Only directories we created inside the private stage can become a child's parent.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use airhand_link::files::RemoteOffer;
 use airhand_proto::files::{CHUNK, FileEntry, FileError, FileKind, MAX_TREE, valid_path};
 use anyhow::{Context, Result, ensure};
 
+use super::available_name;
 use super::staging::{Stage, private_dir};
-use super::{Progress, available_name};
 
 macro_rules! tr {
     ($zh:expr, $cn:literal, $en:literal $(,)?) => {
@@ -69,11 +69,49 @@ fn new_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+// A file-manager upload has no local save dialog. Never create hidden
+// settings, NTFS streams, device names or shell metadata through that route.
+pub fn upload_component(name: &str) -> bool {
+    if name.starts_with('.')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+        || !airhand_proto::files::valid_name(name)
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        if super::super::local_name(name) != name
+            || name.eq_ignore_ascii_case("desktop.ini")
+            || matches!(
+                stem.as_str(),
+                "CON" | "AUX" | "NUL" | "PRN" | "CONIN$" | "CONOUT$"
+            )
+            || ["LPT", "COM"].iter().any(|prefix| {
+                stem.strip_prefix(prefix).is_some_and(|n| {
+                    matches!(n, "¹" | "²" | "³")
+                        || (n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+                })
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) async fn download(
     offer: &RemoteOffer,
     stage: &Stage,
-    progress: &Mutex<Progress>,
+    progress: impl Fn(u64, Option<u64>),
     is_zh: bool,
+    upload: bool,
 ) -> Result<(usize, usize)> {
     let check = || {
         if offer.is_current() {
@@ -83,17 +121,34 @@ pub(super) async fn download(
         }
     };
     check()?;
+    if upload {
+        ensure!(
+            offer
+                .items()
+                .iter()
+                .all(|item| upload_component(item.name())),
+            "invalid upload name"
+        );
+    }
     let mut buf = vec![0; CHUNK];
-    save(
+    let done = Cell::new(0u64);
+    let total = Cell::new(None);
+    let excluded = Cell::new(0usize);
+    let (saved, skipped) = save(
         offer.items(),
         stage,
         async |path| {
             check()?;
-            let tree = offer
+            let mut tree = offer
                 .list(path, true)
                 .await
                 .map_err(|e| remote_error(e, is_zh))?;
             check()?;
+            if upload {
+                let before = tree.len();
+                tree.retain(|entry| entry.path.iter().all(|name| upload_component(name)));
+                excluded.set(excluded.get() + before - tree.len());
+            }
             Ok(tree)
         },
         async |path, entry, mut file| {
@@ -106,15 +161,40 @@ pub(super) async fn download(
                     .map_err(|e| remote_error(e, is_zh))?;
                 ensure!(n != 0, "incomplete file");
                 file.write_all(&buf[..n])?;
-                progress.lock().unwrap().done += n as u64;
+                done.set(done.get() + n as u64);
+                progress(done.get(), total.get());
                 tokio::task::yield_now().await;
             }
             file.flush()?;
             check()
         },
-        |total| progress.lock().unwrap().total = Some(total),
+        |size| {
+            total.set(Some(size));
+            progress(done.get(), total.get());
+        },
     )
-    .await
+    .await?;
+    Ok((saved, skipped + excluded.get()))
+}
+
+#[cfg(test)]
+#[test]
+fn upload_does_not_create_hidden_files_or_device_paths() {
+    for name in [
+        "..",
+        ".private",
+        "dir/name",
+        r"root\file",
+        "C:secret",
+        "a\0b",
+    ] {
+        assert!(!upload_component(name));
+    }
+    #[cfg(windows)]
+    for name in ["NUL", "NUL .txt", "COM¹", "desktop.ini", "abc.", "a?"] {
+        assert!(!upload_component(name));
+    }
+    assert!(upload_component("照片 01.jpg"));
 }
 
 fn add_sizes(entries: &[FileEntry], total: u64) -> Result<u64> {

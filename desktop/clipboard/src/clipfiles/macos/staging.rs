@@ -19,7 +19,10 @@ pub(in crate::clipfiles) struct Storage {
 }
 
 impl Storage {
-    pub(super) fn new(paths: &airhand_paths::DesktopPaths, exe: Option<PathBuf>) -> Self {
+    pub(in crate::clipfiles) fn new(
+        paths: &airhand_paths::DesktopPaths,
+        exe: Option<PathBuf>,
+    ) -> Self {
         // Recovery links must outlive the updater cache, logout and remounts.
         // Don't let a received filename become an application setting or put
         // a completed transfer where the app may subsequently remove it.
@@ -252,7 +255,7 @@ pub(in crate::clipfiles) fn private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
     if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {

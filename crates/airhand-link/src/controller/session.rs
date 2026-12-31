@@ -385,6 +385,8 @@ pub enum SessionEvent {
     Gamepad {
         state: GamepadSupport,
         detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        xbox_one: Option<bool>,
     },
     /// 第 `pad` 个手柄该怎么震（大马达、小马达，0-255），直到下一次；都是 0 是停下
     Rumble {
@@ -1095,14 +1097,22 @@ pub(super) async fn run(
                         port.receive(generation, frame, out.as_ref());
                     }
                 }
-                HostMsg::Gamepad { state, detail } => {
+                HostMsg::Gamepad {
+                    state,
+                    detail,
+                    xbox_one,
+                } => {
                     // 对方版本新增的状态：不知道能不能接，当作不支持（界面不发手柄的输入）
                     let state = if state.is_known() {
                         state
                     } else {
                         GamepadSupport::Unsupported
                     };
-                    let _ = out.event(SessionEvent::Gamepad { state, detail });
+                    let _ = out.event(SessionEvent::Gamepad {
+                        state,
+                        detail,
+                        xbox_one,
+                    });
                 }
                 HostMsg::Rumble { pad, large, small } if pad < MAX_GAMEPADS => {
                     let _ = out.event(SessionEvent::Rumble { pad, large, small });

@@ -151,7 +151,14 @@ clang -std=gnu11 -fobjc-arc -fblocks desktop/tests/dualsense-playback.m \
 
 The hardware test sends legacy or enhanced rumble, stops it, then plays haptics directly on ch2 or ch3. Compare the acceleration delta RMS against the resting readings. Both HID and both PCM stages should rise clearly above rest. This test bypasses Windows and the network.
 
-Enable passthrough on the Mac, keep the session focused and run these checks on the Windows host. With [uv](https://docs.astral.sh/uv/) installed, run the first two commands with Steam and games closed. The third only observes the controller render endpoint. Trigger a Steam identification pulse or in-game effect during that run.
+On a controlling Windows PC, turn off passthrough and place one wired DualSense on a table. The first test checks feature reports and briefly vibrates the pad. Compare acceleration at rest with both rumble modes and both PCM channels. Run the second test only with microphone consent. It opens the controller microphone for about 300 ms, counts frames and discards the audio.
+
+```powershell
+cargo test --manifest-path desktop/Cargo.toml windows_wired_haptics -- --ignored --nocapture
+cargo test --manifest-path desktop/Cargo.toml windows_wired_microphone -- --ignored --nocapture
+```
+
+For remote tests, enable native passthrough on the controlling computer and keep the session focused. Run the following commands on the Windows host. With [uv](https://docs.astral.sh/uv/) installed, run the first two commands with Steam and games closed. The third only observes the controller render endpoint. Trigger a Steam identification pulse or in-game effect during that run.
 
 ```powershell
 uv run tools/probe-dualsense.py hid

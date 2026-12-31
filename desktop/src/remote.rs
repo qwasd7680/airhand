@@ -672,8 +672,10 @@ impl Remote {
             SessionEvent::Camera { generation, state } if !self.view_only => {
                 self.camera_status(generation, state)
             }
-            SessionEvent::Gamepad { state, .. } if !self.view_only => self.gamepad_status(state),
-            #[cfg(target_os = "macos")]
+            SessionEvent::Gamepad {
+                state, xbox_one, ..
+            } if !self.view_only => self.gamepad_status(state, xbox_one == Some(true)),
+            #[cfg(any(windows, target_os = "macos"))]
             SessionEvent::DualSense { generation, error } if self.in_control_mode() => {
                 self.dualsense_status(generation, error)
             }
@@ -850,7 +852,7 @@ impl Remote {
     }
 
     fn release(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         self.stop_dualsense();
         self.release_inputs();
     }

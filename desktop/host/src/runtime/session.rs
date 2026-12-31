@@ -690,7 +690,11 @@ impl Desktop {
         }
         let (state, detail) = status.clone();
         info!(session_id = self.session_id, ?state, ?detail, "gamepads");
-        self.out.send(&HostMsg::Gamepad { state, detail })?;
+        self.out.send(&HostMsg::Gamepad {
+            state,
+            detail,
+            xbox_one: gamepad::supports_xbox_one().then_some(true),
+        })?;
         #[cfg(windows)]
         if state == airhand_proto::session::GamepadSupport::Ready
             && self.extension.is_none()

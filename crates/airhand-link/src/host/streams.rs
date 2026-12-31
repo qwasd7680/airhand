@@ -1035,6 +1035,7 @@ mod tests {
             left_y: 0,
             right_x: 0,
             right_y: 0,
+            xbox_one: None,
         };
         let removed = InputEvent::GamepadRemoved { pad: 0 };
         assert_eq!(

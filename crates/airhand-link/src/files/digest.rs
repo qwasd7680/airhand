@@ -97,7 +97,7 @@ pub(super) fn answer(
     size: u64,
     mtime: Option<u64>,
 ) {
-    if !inner.verified.load(Ordering::Acquire) {
+    if !inner.verified() {
         return;
     }
     let Some(inbox) = inner.manager.get() else {

@@ -42,14 +42,16 @@ Environment variables (see `docker-compose.yml`):
 
 ### Segmented large transfers
 
-To keep each stream and each clipboard paste at 50 MiB while allowing a file manager batch of up to 2 GiB, add these lines to the `.env` file next to this checkout’s `docker-compose.yml`.
+Two updated desktop apps negotiate automatic segmentation on their first directory listing. Existing relays already advertise the stream size, so no relay update or setting change is required. The smaller advertised limit wins. Zero prohibits relaying file data. If both report unlimited, the transfer needs no segmentation. Reconnect to the relay to refresh changed limits.
+
+**Optional batch limit**. To additionally restrict each file manager batch to 2 GiB on a relay supporting this option, use the following settings in the `.env` file next to this checkout’s `docker-compose.yml`.
 
 ```dotenv
 AIRHAND_MAX_FILE_SIZE=50MiB
 AIRHAND_MAX_TRANSFER_SIZE=2GiB
 ```
 
-Run `docker compose up -d --build airhand` from a checkout that includes this feature, then reconnect both updated desktop apps. The file manager queue shows the batch and segment limits. A 120 MiB file uses three streams of 50, 50 and 20 MiB and appears as one verified file at the destination. The relay enforces the wire budget per stream. The clients enforce the aggregate selection size. On older relays, increasing `AIRHAND_MAX_FILE_SIZE` also increases the clipboard limit.
+To apply that optional batch limit, run `docker compose up -d --build airhand` from a checkout that includes the option, then reconnect both updated desktop apps. The file manager queue shows the batch and segment limits. A 120 MiB file uses three streams of 50, 50 and 20 MiB and appears as one verified file at the destination. The relay enforces the wire budget per stream. The clients enforce the aggregate selection size. On older relays, increasing `AIRHAND_MAX_FILE_SIZE` also increases the clipboard limit.
 
 The distroless image (`ghcr.io/sqlpxc/airhand-server`) runs as root inside the container. With rootful Docker on Linux, the files it creates in the bind mount normally belong to root. Check ownership when backing up or switching to a different service account.
 

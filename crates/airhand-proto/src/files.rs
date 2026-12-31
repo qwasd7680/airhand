@@ -302,6 +302,10 @@ pub struct TransferFeatures {
     pub stream: Option<u64>,
     #[n(2)]
     pub batch: Option<u64>,
+    /// Both peers can split on the relay's advertised stream budget even
+    /// when it does not advertise a separate aggregate batch limit.
+    #[cbor(n(3), default, skip_if = "crate::session::is_false")]
+    pub auto_segment: bool,
 }
 
 /// Paths are single components relative to the host's published roots. Only
@@ -526,6 +530,32 @@ mod tests {
     }
 
     #[test]
+    fn verified_peers_predating_auto_segmentation_still_decode_features() {
+        #[derive(Encode, Decode, Debug, PartialEq)]
+        struct Previous {
+            #[n(0)]
+            version: u8,
+            #[n(1)]
+            stream: Option<u64>,
+            #[n(2)]
+            batch: Option<u64>,
+        }
+        let old = Previous {
+            version: 1,
+            stream: Some(50 << 20),
+            batch: None,
+        };
+        let decoded: TransferFeatures = minicbor::decode(&minicbor::to_vec(&old).unwrap()).unwrap();
+        assert!(!decoded.auto_segment);
+        let updated = TransferFeatures {
+            auto_segment: true,
+            ..decoded
+        };
+        let back: Previous = minicbor::decode(&minicbor::to_vec(updated).unwrap()).unwrap();
+        assert_eq!(back, old);
+    }
+
+    #[test]
     fn legacy_manager_messages_ignore_only_the_new_optional_fields() {
         #[derive(Encode, Decode, PartialEq, Debug)]
         enum OldRequest {
@@ -553,6 +583,7 @@ mod tests {
                 version: 1,
                 stream: Some(50 << 20),
                 batch: Some(2 << 30),
+                auto_segment: true,
             }),
         );
         let decoded: OldFile = minicbor::decode(&minicbor::to_vec(modern).unwrap()).unwrap();

@@ -23,7 +23,7 @@ mod manager;
 mod send;
 mod serve;
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -117,7 +117,6 @@ pub(crate) struct Inner {
     closed: watch::Sender<bool>,
     blocked: AtomicU8,
     manager: std::sync::OnceLock<manager::Inbox>,
-    verified: AtomicBool,
 }
 
 impl Files {
@@ -146,7 +145,6 @@ impl Files {
             closed: watch::Sender::new(false),
             blocked: AtomicU8::new(0),
             manager: Default::default(),
-            verified: AtomicBool::new(false),
         });
         // The session owner can be aborted before its normal teardown path
         // (including before the first poll). The receiver owns that lifetime.

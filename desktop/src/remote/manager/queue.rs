@@ -18,10 +18,15 @@ fn route(policy: TransferPolicy) -> String {
             .into();
         }
         Some(n) => format!("{} {}", tr("中转每批上限", "Relay batch limit"), size(n)),
+        None if policy.segment.is_some() => tr("中转", "Relay").into(),
         None => tr("中转不限大小", "Relay · no size limit").into(),
     };
     if let Some(n) = policy.segment {
-        text.push_str(&format!(" · {} {}", tr("每段", "Segments"), size(n)));
+        text.push_str(&format!(
+            " · {} {}",
+            tr("自动分片", "Auto segment"),
+            size(n)
+        ));
     }
     text
 }
@@ -570,11 +575,20 @@ impl Queue {
         let pending = self.rows.iter().filter(|t| t.state.pending()).count();
         let label = self.network_label();
         let hint = match self.policy {
+            Some(policy)
+                if !policy.direct && policy.segment.is_some() && policy.relay_limit.is_none() =>
+            {
+                let help = tr(
+                    "按中转服务器的单流上限自动分片，接收后校验并合成一个文件。",
+                    "Files are split at the relay's stream limit and verified as a single file on receipt.",
+                );
+                format!("{label}\n{help}")
+            }
             Some(policy) if !policy.direct && policy.relay_limit.is_some_and(|n| n > 0) => {
                 let help = if policy.verified {
                     tr(
-                        "文件超出每批上限时，可使用直连，或请中转管理员调高 AIRHAND_MAX_TRANSFER_SIZE。",
-                        "If the batch is too large, connect directly or ask the relay administrator to raise AIRHAND_MAX_TRANSFER_SIZE.",
+                        "整批超限时可分批发送或使用直连。更新两端可自动识别单流上限，仍须遵守服务器设置的整批上限。",
+                        "Send smaller batches or connect directly. Updated peers detect the stream limit and respect any separate batch limit.",
                     )
                 } else {
                     tr(
@@ -663,7 +677,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::{
-        Action, Event, Folder, MAX_RECONNECTS, Queue, State, Transfer, TransferPolicy, route,
+        Action, Event, Folder, MAX_RECONNECTS, Queue, State, Transfer, TransferPolicy, route, tr,
     };
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -882,10 +896,21 @@ mod tests {
         };
         assert!(route(p).contains("512.0 MiB"));
         assert!(route(p).contains("50.0 MiB"));
+        p.relay_limit = None;
+        assert_eq!(
+            route(p),
+            format!(
+                "{} · {} 50.0 MiB",
+                tr("中转", "Relay"),
+                tr("自动分片", "Auto segment")
+            )
+        );
+        p.segment = Some(12_345);
+        assert!(route(p).contains("12.1 KiB"));
         p.direct = true;
-        assert!(!route(p).contains("MiB"));
+        assert_eq!(route(p), tr("直连", "Direct"));
         p.direct = false;
         p.relay_limit = Some(0);
-        assert!(!route(p).contains("MiB"));
+        assert!(!route(p).contains("KiB"));
     }
 }

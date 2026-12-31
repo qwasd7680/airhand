@@ -108,6 +108,7 @@ fn managers(pair: &Pair, batch: Option<u64>, verified: bool) -> (FileChannel, Fi
             version: 1,
             stream: files.0.limit,
             batch,
+            auto_segment: true,
         }));
     }
     (pair.giver.manager().unwrap(), pair.taker.manager().unwrap())
@@ -159,6 +160,92 @@ async fn manager_segments_a_resumed_file_without_gaps_or_double_counting() {
 }
 
 #[tokio::test]
+async fn file_manager_automatically_sizes_ranges_on_a_stream_only_relay() {
+    let temp = Temp::new("auto-range");
+    let path = temp.0.join("payload");
+    for cap in [53, 1_003, 256 * 1024 + 37] {
+        let len = cap * 2 + 1;
+        let bytes = content(len as usize, 47);
+        std::fs::write(&path, &bytes).unwrap();
+        let pair = pair(Some(cap)).await;
+        let (sender, mut receiver) = managers(&pair, None, true);
+        assert_eq!(sender.policy().segment, Some(cap));
+        assert_eq!(sender.policy().relay_limit, None);
+        let _grant = sender.offer(std::slice::from_ref(&path), || true).unwrap();
+        let remote = manager_offer(&mut receiver).await;
+        let mut file = remote.open(p(&["payload"]), len, None);
+        assert!(read_all(&mut file).await.unwrap() == bytes);
+        assert_eq!(
+            *pair.fetches.lock().unwrap(),
+            [(1, 0, cap), (2, cap, 2 * cap), (3, 2 * cap, len)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn manager_limits_are_frozen_and_legacy_peers_keep_their_wire_layout() {
+    let pair = pair(Some(1000)).await;
+    let features = TransferFeatures {
+        version: 1,
+        stream: Some(1000),
+        batch: None,
+        auto_segment: false,
+    };
+    pair.giver.enable_manager();
+    pair.giver.negotiate(Some(features));
+    let channel = pair.giver.manager().unwrap();
+    assert!(channel.policy().verified);
+    assert_eq!(channel.policy().segment, None);
+    assert_eq!(channel.policy().relay_limit, Some(1000));
+    pair.giver.negotiate(Some(TransferFeatures {
+        auto_segment: true,
+        ..features
+    }));
+    assert_eq!(channel.policy().segment, None);
+
+    pair.taker.enable_manager_with_limit(Some(3000));
+    pair.taker.negotiate(Some(TransferFeatures {
+        batch: Some(3000),
+        ..features
+    }));
+    let channel = pair.taker.manager().unwrap();
+    assert_eq!(channel.policy().segment, Some(1000));
+    assert_eq!(channel.policy().relay_limit, Some(3000));
+}
+
+#[tokio::test]
+async fn auto_segments_match_after_falling_back_from_direct_to_relay() {
+    let tmp = Temp::new("auto-fallback");
+    let path = tmp.0.join("data");
+    let bytes = content(2_007, 31);
+    std::fs::write(&path, &bytes).unwrap();
+    let pair = pair(Some(1000)).await;
+    let (sender, mut receiver) = managers(&pair, None, true);
+    let paths = pair
+        .giver
+        .0
+        .transport
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone();
+    let connection = pair._conns.0.clone();
+    let _mirror = paths.attach(connection.clone(), connection.open_uni().await.unwrap());
+    assert!(sender.policy().direct);
+    let _grant = sender.offer(&[path], || true).unwrap();
+    let offer = manager_offer(&mut receiver).await;
+    let mut file = offer.open(p(&["data"]), bytes.len() as u64, None);
+    let mut first = [0; 1_000];
+    assert_eq!(file.read(&mut first).await.unwrap(), first.len());
+    paths.detach();
+    assert!(!sender.policy().direct);
+    assert_eq!(&first[..], &bytes[..1000]);
+    assert_eq!(read_all(&mut file).await.unwrap(), bytes[1000..]);
+}
+
+#[tokio::test]
 async fn manager_never_segments_when_disabled_or_over_the_batch_limit() {
     let temp = Temp::new("segments-policy");
     let small = temp.0.join("small");
@@ -166,7 +253,7 @@ async fn manager_never_segments_when_disabled_or_over_the_batch_limit() {
     std::fs::write(&small, [0u8; 500]).unwrap();
     std::fs::write(&big, [1u8; 1501]).unwrap();
     for (stream, batch, verified) in [
-        (1000, None, true),
+        (1000, None, false),
         (1000, Some(3000), false),
         (0, Some(3000), true),
         (1000, Some(2000), true),
@@ -262,7 +349,7 @@ async fn manager_transports_more_than_fifty_mib() {
     let bytes = content(len as usize, 17);
     std::fs::write(&path, &bytes).unwrap();
     let pair = pair(Some(cap)).await;
-    let (sender, mut receiver) = managers(&pair, Some(len), true);
+    let (sender, mut receiver) = managers(&pair, None, true);
     let grant = sender.offer(&[path], || true).unwrap();
     let offer = manager_offer(&mut receiver).await;
     let mut file = offer.open(p(&["large.bin"]), len, None);

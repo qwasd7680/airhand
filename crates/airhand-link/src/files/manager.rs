@@ -25,6 +25,50 @@ pub struct TransferPolicy {
     pub segment: Option<u64>,
 }
 
+/// Computed symmetrically by the two endpoints. The relay's wire_size()
+/// already accounts for the fetch ID, frame lengths and authentication tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    segment: Option<u64>,
+    batch: Option<u64>,
+}
+
+impl Limits {
+    fn agree(local: TransferFeatures, peer: TransferFeatures) -> Option<Self> {
+        // None is unbounded, whereas zero forbids file data on the relay.
+        let tighter = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            _ => a.or(b),
+        };
+        if local.version != peer.version {
+            return None;
+        }
+        let (stream, batch) = if local.auto_segment && peer.auto_segment {
+            (
+                tighter(local.stream, peer.stream),
+                tighter(local.batch, peer.batch),
+            )
+        } else {
+            // First-generation verified peers segment only when both see
+            // identical limits and a separate, larger batch allowance.
+            if local.stream != peer.stream || local.batch != peer.batch {
+                return None;
+            }
+            (local.stream, local.batch.or(local.stream))
+        };
+        if stream == Some(0) || batch == Some(0) {
+            return Some(Self {
+                segment: None,
+                batch: Some(0),
+            });
+        }
+        Some(Self {
+            segment: stream.filter(|&s| batch.is_none_or(|b| b > s)),
+            batch,
+        })
+    }
+}
+
 impl LocalFs {
     /// File manager listings and recursive uploads must show the same items.
     /// Filter before announcing names, calculating totals or checking quotas.
@@ -65,7 +109,7 @@ pub(super) struct Inbox {
     rx: Mutex<Option<mpsc::Receiver<ManagerEvent>>>,
     peer: [u8; 32],
     features: TransferFeatures,
-    negotiated: OnceLock<()>,
+    negotiated: OnceLock<Option<Limits>>,
     rate: AtomicU64,
     pub(super) hashes: digest::Hashes,
 }
@@ -105,6 +149,7 @@ impl Files {
                     version: 1,
                     stream: self.0.limit,
                     batch,
+                    auto_segment: true,
                 },
                 negotiated: OnceLock::new(),
                 rate: AtomicU64::new(0),
@@ -119,16 +164,14 @@ impl Files {
     /// stream geometry. An unsupported peer keeps the original wire rules.
     pub(super) fn negotiate(&self, features: Option<TransferFeatures>) {
         if let Some(inbox) = self.0.manager.get() {
-            inbox.negotiated.get_or_init(|| {
-                self.0
-                    .verified
-                    .store(features == Some(inbox.features), Ordering::Release);
-            });
+            inbox
+                .negotiated
+                .get_or_init(|| features.and_then(|peer| Limits::agree(inbox.features, peer)));
         }
     }
 
     pub fn verified(&self) -> bool {
-        self.0.verified.load(Ordering::Acquire)
+        self.0.verified()
     }
 
     /// Never accept a peer-supplied filesystem key. The token identifies a
@@ -186,36 +229,36 @@ impl Files {
 }
 
 impl Inner {
+    fn limits(&self) -> Option<Limits> {
+        *self.manager.get()?.negotiated.get()?
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        self.limits().is_some()
+    }
+
     pub(super) fn direct_files(&self) -> bool {
-        self.transport
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|t| t.paths.is_lan() || t.paths.direct().is_some())
+        self.transport.lock().unwrap().as_ref().is_some_and(|t| {
+            t.paths.is_lan() || t.paths.direct().is_some_and(|c| c.close_reason().is_none())
+        })
     }
 
     pub(super) fn segment_limit(&self) -> Option<u64> {
-        let stream = self.limit?;
-        let batch = self.manager.get()?.features.batch?;
-        (self.verified.load(Ordering::Acquire) && stream > 0 && batch > stream).then_some(stream)
+        self.limits()?.segment
     }
 
     pub(super) fn batch_limit(&self) -> Option<u64> {
-        if self.segment_limit().is_some() {
-            self.manager.get()?.features.batch
-        } else {
-            self.limit
-        }
+        self.limits().map_or(self.limit, |limits| limits.batch)
     }
 
     pub(super) fn report_rate(&self, rate: Option<u64>) {
-        if self.verified.load(Ordering::Acquire) && !self.is_closed() {
+        if self.verified() && !self.is_closed() {
             let _ = self.peer.send(FileMsg::Rate(rate));
         }
     }
 
     pub(super) fn receive_rate(&self, rate: Option<u64>) {
-        if self.verified.load(Ordering::Acquire)
+        if self.verified()
             && let Some(inbox) = self.manager.get()
         {
             inbox
@@ -227,7 +270,7 @@ impl Inner {
 
 impl RemoteOffer {
     pub fn verified(&self) -> bool {
-        self.inner.verified.load(Ordering::Acquire)
+        self.inner.verified()
     }
 }
 
@@ -283,5 +326,57 @@ impl FileChannel {
             return Err(FileError::Expired);
         }
         selection.publish(&self.files)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Limits, TransferFeatures};
+
+    #[test]
+    fn auto_limits_are_symmetric_and_never_raise_the_relay_budget() {
+        let features = |stream, batch| TransferFeatures {
+            version: 1,
+            stream,
+            batch,
+            auto_segment: true,
+        };
+        for (a, b, segment, batch) in [
+            (features(None, None), features(None, None), None, None),
+            (
+                features(Some(50), None),
+                features(Some(20), None),
+                Some(20),
+                None,
+            ),
+            (
+                features(Some(50), None),
+                features(None, None),
+                Some(50),
+                None,
+            ),
+            (
+                features(Some(50), Some(90)),
+                features(Some(40), Some(70)),
+                Some(40),
+                Some(70),
+            ),
+            (
+                features(Some(50), None),
+                features(Some(40), Some(70)),
+                Some(40),
+                Some(70),
+            ),
+            (
+                features(Some(0), None),
+                features(Some(50), None),
+                None,
+                Some(0),
+            ),
+        ] {
+            let expected = Some(Limits { segment, batch });
+            assert_eq!(Limits::agree(a, b), expected);
+            assert_eq!(Limits::agree(b, a), expected);
+        }
     }
 }

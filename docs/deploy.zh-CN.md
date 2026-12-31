@@ -42,14 +42,16 @@ docker compose logs airhand | grep fingerprint
 
 ### 分段传输大文件
 
-若希望保留每条流和剪贴板每批 50 MiB 的限制，同时允许文件管理器传输最多 2 GiB 的一批文件，在本仓库的 `docker-compose.yml` 同级目录的 `.env` 中加入以下两行。
+两台新版桌面端会在首次列目录时协商自动分片。只要现有中转下发了正的单流上限，就可以直接使用，无需升级中转或配置额外参数。每段大小取两端收到的较小上限。上限为 `0` 时禁止中转传文件，双方都收到 `unlimited` 时无需分片。修改服务器单流配置后，重新连接中转以读取新值。
+
+**可选的单批上限**。若管理员还希望将独立文件管理器的每批总量限制为 2 GiB，可在支持该选项的中转上配置以下两个值。使用本仓库的 Docker Compose 时，在 `docker-compose.yml` 同级的 `.env` 中加入以下两行。
 
 ```dotenv
 AIRHAND_MAX_FILE_SIZE=50MiB
 AIRHAND_MAX_TRANSFER_SIZE=2GiB
 ```
 
-从包含本功能的源码运行 `docker compose up -d --build airhand`，再重新连接两台已更新的桌面端。独立文件管理器队列会显示单批上限和每段大小。120 MiB 的文件会自动分为 50、50、20 MiB 三段，接收端只保存一个校验通过的文件。服务器只按单条流限制密文字节数，双方客户端按整批总量检查限额。旧版中转仅支持原有的 `AIRHAND_MAX_FILE_SIZE`，直接调高它也会放宽剪贴板限额。
+仅在需要增加单批限制时，从包含该选项的源码运行 `docker compose up -d --build airhand`，再重新连接两台已更新的桌面端。独立文件管理器队列会显示单批上限和每段大小。120 MiB 的文件会自动分为 50、50、20 MiB 三段，接收端只保存一个校验通过的文件。服务器只按单条流限制密文字节数，双方客户端按整批总量检查限额。旧版中转仅支持原有的 `AIRHAND_MAX_FILE_SIZE`，直接调高它也会放宽剪贴板限额。
 
 镜像（`ghcr.io/sqlpxc/airhand-server`）基于 distroless，在容器里以 root 运行。在 Linux 宿主机上使用 rootful Docker 时，挂载目录里生成的文件通常属于 root。备份或切换服务账户时请检查所有权。
 

@@ -59,6 +59,7 @@ pub fn init_desktop(
     refresh: impl Fn() + Send + Sync + 'static,
 ) {
     UI.get_or_init(|| {
+        receive::recover();
         let storage = staging::Storage::new(paths, std::env::current_exe().ok());
         if let Err(e) = staging::recover(&storage) {
             tracing::warn!("cleaning up an interrupted file transfer: {e}");
@@ -280,6 +281,7 @@ pub(super) fn finished(result: Result<Option<(usize, usize)>>, notify: bool) {
 
 /// The worker must finish before uninstall removes its recovery record or resets permissions.
 pub fn shutdown() -> io::Result<()> {
+    receive::resume::shutdown();
     let Some(ui) = UI.get() else {
         // No profile was opened: don't resolve or touch a recovery directory.
         return Ok(());

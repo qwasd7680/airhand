@@ -26,6 +26,8 @@ use super::send::{SendState, Tracking};
 use super::{Inner, Provider, RemoteFile, RemoteOffer, matches_offered_root};
 use crate::lanes::open_lane;
 
+mod pacing;
+
 /// 最多留着这么多个本端的公告（最新的和之前的：对方可能还在从之前的那个复制）
 const KEEP_OFFERS: usize = 2;
 /// 一个公告最多记着这么多棵列过的树（分页用）
@@ -43,6 +45,23 @@ pub(super) struct Local {
     /// 最近一次取用的编号（必须递增，见 `airhand_proto::files`）
     last_fetch: Option<u32>,
     serving: HashMap<u32, Serving>,
+    /// Shared across ranges (and simultaneous reads) on this manager session.
+    pacer: Option<Arc<Mutex<pacing::Pacer>>>,
+}
+
+/// Both sides use the negotiated range size even while a direct path is
+/// available. A path change cannot make them disagree about a stream's EOF.
+pub(super) fn range_end(inner: &Inner, offset: u64, size: u64) -> u64 {
+    match inner.segment_limit() {
+        Some(n) if n > 0 => offset.saturating_add(n).min(size),
+        _ => size,
+    }
+}
+
+/// Additional application pacing in bytes per second, when active.
+pub(super) fn rate_limit(inner: &Inner) -> Option<u64> {
+    let pacer = inner.local.lock().unwrap().pacer.clone()?;
+    pacer.lock().unwrap().rate_limit()
 }
 
 /// A forwarded selection is never interpreted as a path on the controller.
@@ -55,7 +74,7 @@ pub(super) enum Source {
 /// 本端的一个公告
 pub(super) struct Offer {
     clip: u32,
-    source: Source,
+    pub(super) source: Source,
     tracking: Option<Tracking>,
     items: Vec<FileEntry>,
     /// 整个公告不超过中转的上限（第一次要经中转发时才算，见模块说明）
@@ -63,7 +82,7 @@ pub(super) struct Offer {
     /// 列过的树（分页时接着用）
     trees: Mutex<VecDeque<Tree>>,
     listings: Arc<Semaphore>,
-    revoked: watch::Sender<bool>,
+    pub(super) revoked: watch::Sender<bool>,
     // Only allocated for forwarding: keep metadata that B actually offered,
     // independently of the last few directory pages in the listing cache.
     forwarded: Option<tokio::sync::Mutex<ForwardIndex>>,
@@ -261,7 +280,7 @@ fn remove_offer(inner: &Inner, local: &mut Local, index: usize) {
 }
 
 /// 在仍保留的公告里找允许这次列目录或读文件的顶层项。
-fn find(
+pub(super) fn find(
     inner: &Inner,
     clip: u32,
     path: &[String],
@@ -438,7 +457,7 @@ impl Offer {
 
     /// Each hop enforces its own whole-offer limit. Concurrent file reads
     /// share one size check; directory metadata is reused on the forwarding hop.
-    async fn within(&self, limit: u64) -> Result<bool, FileError> {
+    pub(super) async fn within(&self, limit: u64) -> Result<bool, FileError> {
         self.relay_ok
             .get_or_try_init(|| async {
                 let mut remaining = limit;
@@ -651,11 +670,19 @@ async fn serve_one(
     let code = |c: u32| VarInt::from_u32(c);
     let error = match &r {
         Ok(()) => None,
+        // The manager's reader retries transient errors from its last
+        // position. Do not retire its upload grant ahead of that retry.
+        Err(Stop::Broken | Stop::Failed(FileError::Closed | FileError::Busy))
+            if inner.manager.get().is_some() =>
+        {
+            None
+        }
         Err(Stop::Cancelled) => Some(SendState::Cancelled),
         Err(Stop::Failed(e)) => Some(SendState::Failed(*e)),
         Err(Stop::Stopped(c)) if *c == code(reset::RELAY_LIMIT) => {
             Some(SendState::Failed(FileError::TooLarge))
         }
+        Err(Stop::Stopped(_)) if inner.manager.get().is_some() => None,
         Err(_) => Some(SendState::Failed(FileError::Closed)),
     };
     match r {
@@ -685,6 +712,12 @@ async fn serve_one(
         Err(Stop::Stopped(_) | Stop::Broken) => {
             if let Some(s) = &mut stream {
                 let _ = s.reset(code(0));
+            } else {
+                // There is no stream id at the peer to observe a reset yet.
+                inner.send(FileMsg::Failed {
+                    fetch,
+                    error: FileError::Closed,
+                });
             }
         }
     }
@@ -805,38 +838,90 @@ async fn send_file(
         let active = transport.as_ref().ok_or(Stop::Cancelled)?;
         (active.paths.clone(), active.keys.sealer(req.fetch))
     };
-    // 直连通着就走直连；只能走中转时整个公告不能超过服务器的上限
-    let conn = match paths.direct() {
+    let end = range_end(inner, req.offset, req.size);
+    let segmented = inner.segment_limit().is_some();
+    // The broker's byte budget on each stream and the host's whole-offer
+    // budget are independent. Neither a seek nor a retry resets the latter.
+    let conn = match paths.direct().filter(|conn| conn.close_reason().is_none()) {
         Some(direct) => direct,
         None => {
-            if let Some(limit) = inner.limit
-                && (req.size > limit || !offer.within(limit).await?)
-            {
-                return Err(FileError::TooLarge.into());
+            if !paths.is_lan() {
+                if inner
+                    .limit
+                    .is_some_and(|cap| cap == 0 || end - req.offset > cap)
+                {
+                    return Err(FileError::TooLarge.into());
+                }
+                if let Some(limit) = inner.batch_limit()
+                    && (req.size > limit || !offer.within(limit).await?)
+                {
+                    return Err(FileError::TooLarge.into());
+                }
             }
             paths.primary().clone()
         }
     };
+    let pacer = inner.manager.get().map(|_| {
+        inner
+            .local
+            .lock()
+            .unwrap()
+            .pacer
+            .get_or_insert_with(Default::default)
+            .clone()
+    });
     let s = stream.insert(
         open_lane(&conn, inner.session_id, SessionLane::File)
             .await
-            .map_err(|_| Stop::Broken)?,
+            .map_err(|_| {
+                paths.report_broken(&conn);
+                Stop::Broken
+            })?,
     );
     write(s, Bytes::copy_from_slice(&req.fetch.to_le_bytes())).await?;
     let mut pos = req.offset;
-    while pos < req.size {
+    if pos != 0
+        && pacer.is_some()
+        && let Some(t) = &offer.tracking
+    {
+        // Unlike clipboard previews the file manager seeks only to resume.
+        // The prefix tracker also handles retries starting before this point.
+        t.lock().unwrap().wrote(&req.path, 0, pos);
+    }
+    while pos < end {
         // 取的一方给了额度才发（见 airhand_proto::files 的"额度"）
+        // A segmented relay counts the framing overhead of ceil(len/CHUNK)
+        // packets. Don't emit a short non-final frame if a read grants just
+        // part of the next chunk. WINDOW is larger than two chunks.
+        let frame_size = (end - pos).min(CHUNK as u64);
+        let needed = if segmented { frame_size } else { 1 };
         let until = *credit
-            .wait_for(|u| *u > pos)
+            .wait_for(|u| *u >= pos + needed)
             .await
             .map_err(|_| Stop::Broken)?;
-        let n = (until - pos).min(CHUNK as u64).min(req.size - pos) as usize;
+        let n = (until - pos).min(frame_size) as usize;
         let (next, mut frame) = reader.frame(n).await?;
         reader = next;
         sealer
             .seal_frame(&mut frame)
             .map_err(|_| Stop::Failed(FileError::Io))?;
-        write(s, Bytes::from(frame)).await?;
+        let mut bytes = Bytes::from(frame);
+        if let Some(pacer) = &pacer {
+            // Slice the sealed frame, not the plaintext. This keeps both the
+            // authenticated framing and relay wire-size accounting unchanged.
+            while !bytes.is_empty() {
+                let (part, delay, report) = pacer.lock().unwrap().reserve(&conn, bytes.len());
+                if let Some(rate) = report {
+                    inner.report_rate(rate);
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                write(s, bytes.split_to(part)).await?;
+            }
+        } else {
+            write(s, bytes).await?;
+        }
         if let Some(t) = &offer.tracking {
             t.lock().unwrap().wrote(&req.path, pos, pos + n as u64);
         }

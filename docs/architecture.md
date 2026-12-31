@@ -392,7 +392,11 @@ The delay from painting to the Canvas to the pixels lighting up is estimated at 
 
 The native manager requests `SessionMode::Files` (6) during the handshake. The host must allow control and file management. Directory operations start after handshake confirmation. An unsupported mode fails without falling back to desktop control. Disabling file management, revoking pairing or enforcing view-only access ends the session.
 
-`FileMsg::Manager` shares the ordered bulk lane with file offers. A request ID identifies each operation and an offer ID binds the selection. Listings are paginated. The host pulls uploads and acknowledges publication. The controller checks download names against the selection and releases the offer after saving. File contents use the existing file streams and relay limits. Closing the window or disconnecting cancels the queue.
+`FileMsg::Manager` shares the ordered bulk lane with file offers. A request ID identifies each operation and an offer ID binds the selection. Listings are paginated. The host pulls uploads and acknowledges publication. The controller checks download names against the selection and releases the offer after saving. The initial listing request and reply negotiate the optional feature version and relay budgets. Older peers keep the original batch limit.
+
+Frames still carry up to 256 KiB. If the relay administrator enables segmentation, each stream is bounded by `AIRHAND_MAX_FILE_SIZE` and each batch by `AIRHAND_MAX_TRANSFER_SIZE`. Every range and retry has a fresh fetch ID. Reads resume from the number of bytes already on disk. The sender samples QUIC RTT, congestion events and packet loss to pace file writes.
+
+Checkpoints bind the authenticated peer, a random task ID, direction, destination folder and selection. The receiver reads back each staged file and compares its SHA-256 digest to the source before publishing. Receipts prevent duplicate top-level items after a lost acknowledgement. Only an automatic reconnect to the same identity with confirmed feature support restores the queue. Create and rename operations are never replayed.
 
 ## Files on the clipboard
 

@@ -138,6 +138,7 @@ impl Platform for FileSession {
                     storage,
                     incoming: None,
                     outgoing: None,
+                    upload: None,
                     listing: None,
                 };
                 while let Some(work) = rx.blocking_recv() {
@@ -186,14 +187,17 @@ impl Platform for FileSession {
                 self.cancel = Some((*id, tx));
                 cancel = Some(rx);
             }
-            ManagerEvent::Message(Msg::Cancel { id })
+            ManagerEvent::Message(Msg::Cancel { id } | Msg::Suspend { id })
                 if self
                     .cancel
                     .as_ref()
                     .is_some_and(|(active, tx)| active == id && !tx.is_closed()) =>
             {
-                self.cancel.take();
-                return Ok(None);
+                if let Some((_, tx)) = self.cancel.take()
+                    && matches!(event, ManagerEvent::Message(Msg::Cancel { .. }))
+                {
+                    let _ = tx.send(());
+                }
             }
             _ => {}
         }
@@ -218,6 +222,7 @@ struct Manager {
     storage: Option<Arc<Storage>>,
     incoming: Option<RemoteOffer>,
     outgoing: Option<(u32, u32)>,
+    upload: Option<(u32, Vec<String>, [u8; 32])>,
     listing: Option<Listing>,
 }
 
@@ -265,7 +270,20 @@ impl Manager {
             | Msg::Rename { id, .. }
             | Msg::Download { id, .. }
             | Msg::Upload { id, .. } => *id,
-            Msg::Cancel { id } | Msg::Finish { id } => {
+            Msg::Cancel { id } | Msg::Finish { id } | Msg::Suspend { id } => {
+                // A stream error can reach the worker before the explicit
+                // cancellation. Clean only its original directory and token.
+                if matches!(msg, Msg::Cancel { .. })
+                    && let Some((active, dir, key)) = &self.upload
+                    && active == id
+                    && let Some(storage) = &self.storage
+                {
+                    let _ = storage.account.run(|| {
+                        let folder = storage.directory(dir)?;
+                        receive::discard_partial(folder.path(), *key, true);
+                        Ok(())
+                    });
+                }
                 if let Some((active, clip)) = self.outgoing
                     && active == *id
                 {
@@ -341,7 +359,12 @@ impl Manager {
                 self.outgoing = Some((id, clip));
                 Ok(Msg::Offered { id, clip })
             }
-            Msg::Upload { id, dir, clip } => {
+            Msg::Upload {
+                id,
+                dir,
+                clip,
+                token,
+            } => {
                 let offer = self
                     .incoming
                     .take()
@@ -349,6 +372,11 @@ impl Manager {
                     .ok_or(FileError::Expired)?;
                 let folder = storage.directory(&dir)?;
                 let cancel = cancel.ok_or(FileError::Invalid)?;
+                let key = token.and_then(|t| self.files.resume_id(t));
+                if self.files.verified() && key.is_none() {
+                    return Err(FileError::Invalid);
+                }
+                self.upload = key.map(|key| (id, dir, key));
                 let mut last = None::<Instant>;
                 let progress = |done, total| {
                     if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
@@ -357,8 +385,44 @@ impl Manager {
                     }
                 };
                 self.listing = None;
-                let (_, skipped) = receive::save_blocking(offer, folder.path(), cancel, progress)
-                    .map_err(|_| FileError::Io)?
+                let result = if let Some(key) = key {
+                    // Sample the state rather than dropping transitions in
+                    // the per-file callback. A large file immediately after
+                    // many tiny files can take minutes to hash on a slow disk.
+                    let (checking, state) = tokio::sync::watch::channel(false);
+                    let files = self.files.clone();
+                    let _heartbeat =
+                        airhand_link::tasks::OwnedTask(offer.runtime().spawn(async move {
+                            let mut last = Instant::now();
+                            let mut previous = false;
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                let active = *state.borrow();
+                                if (active != previous
+                                    || (active && last.elapsed() >= Duration::from_secs(10)))
+                                    && files.send_manager(Msg::Checking { id, active }).is_ok()
+                                {
+                                    last = Instant::now();
+                                    previous = active;
+                                }
+                            }
+                        }));
+                    receive::save_resumable(
+                        offer,
+                        folder.path(),
+                        cancel,
+                        progress,
+                        None,
+                        key,
+                        |active| {
+                            checking.send_replace(active);
+                        },
+                    )
+                } else {
+                    receive::save_blocking(offer, folder.path(), cancel, progress)
+                };
+                let (_, skipped) = result
+                    .map_err(|e| receive::file_error(&e))?
                     .ok_or(FileError::Expired)?;
                 Ok(done(id, None, skipped))
             }

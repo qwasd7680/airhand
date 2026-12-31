@@ -71,6 +71,7 @@ fn incoming(
         kick,
         direct: None,
         file_limit: host.file_limit,
+        manager_limit: host.manager_limit,
     };
     (inc, kick_tx)
 }
@@ -278,6 +279,7 @@ fn test_config(db: Option<std::path::PathBuf>) -> Config {
         new_codes_per_ip: 1000,
         connects_per_minute: 1000,
         file_limit: Some(Config::DEFAULT_FILE_LIMIT),
+        manager_limit: None,
     }
 }
 
@@ -404,6 +406,7 @@ async fn the_client_reports_the_servers_signal_version() {
             &ServerHello {
                 version,
                 file_limit: None,
+                manager_limit: None,
                 observed: None,
             },
         )
@@ -2252,7 +2255,19 @@ async fn check_file_round_trip(desktop: bool) {
 /// first requests sent before a video frame (a file session never has one).
 #[tokio::test]
 async fn file_manager_round_trip_never_enters_the_clipboard() {
-    use airhand_link::files::{FileChannel, LocalFs, ManagerEvent};
+    check_manager_session(2, b"abc").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "sends more than 100 MiB through a real loopback broker"]
+async fn file_manager_large_batch_through_a_fifty_mib_relay() {
+    let limit = Config::DEFAULT_FILE_LIMIT;
+    let bytes: Vec<_> = (0..limit + 1_048_579).map(|i| (i % 251) as u8).collect();
+    check_manager_session(limit, &bytes).await;
+}
+
+async fn check_manager_session(limit: u64, bytes: &[u8]) {
+    use airhand_link::files::{FileChannel, LocalFs, ManagerEvent, RemoteFile};
     use airhand_proto::files::{FileError, ManagerMsg as Msg};
     use airhand_proto::handshake::SessionMode;
     struct FileGate(Identity);
@@ -2283,8 +2298,31 @@ async fn file_manager_round_trip_never_enters_the_clipboard() {
             .unwrap()
             .unwrap()
     }
-    let (_broker, cfg) = start().await;
+    async fn check_contents(mut file: RemoteFile, bytes: &[u8], limit: u64) {
+        let mut buf = vec![0; 127_003];
+        let mut count = 0;
+        let mut boundary = false;
+        while count < bytes.len() {
+            let n = timeout(Duration::from_secs(15), file.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0 && buf[..n] == bytes[count..count + n]);
+            count += n;
+            boundary |= count as u64 == limit;
+        }
+        assert!(boundary);
+        assert_eq!(file.read(&mut buf).await, Ok(0));
+    }
+    let batch = limit * 2 + 1;
+    let (_broker, cfg) = start_cfg(Config {
+        file_limit: Some(limit),
+        manager_limit: Some(batch),
+        ..test_config(None)
+    })
+    .await;
     let (mut host, id) = register(&cfg, None).await;
+    assert_eq!(host.manager_limit, Some(batch));
     let svc = ControllerService::start(
         Arc::new(cfg),
         tokio::runtime::Handle::current(),
@@ -2325,6 +2363,8 @@ async fn file_manager_round_trip_never_enters_the_clipboard() {
     assert!(svc.file_manager(info.sid).is_none());
     let files = session.files.as_ref().unwrap();
     let mut remote = files.manager().unwrap();
+    assert!(!client.policy().verified);
+    assert_eq!(client.policy().relay_limit, Some(limit));
     let dir = vec!["Downloads".to_owned()];
     let msg = Msg::List {
         id: 1,
@@ -2344,15 +2384,21 @@ async fn file_manager_round_trip_never_enters_the_clipboard() {
         recv(&mut client).await,
         ManagerEvent::Message(Msg::Listing { id: 1, .. })
     ));
+    assert!(client.policy().verified && remote.policy().verified);
+    assert_eq!(client.policy().segment, Some(limit));
+    assert_eq!(client.policy().relay_limit, Some(batch));
+    let token = airhand_link::files::transfer_token();
+    assert_ne!(client.resume_id(token), remote.resume_id(token));
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("文件.txt");
-    std::fs::write(&path, b"abc").unwrap();
+    std::fs::write(&path, bytes).unwrap();
     let grant = client.offer(std::slice::from_ref(&path), || true).unwrap();
     client
         .send(Msg::Upload {
             id: 2,
             dir,
             clip: grant.clip(),
+            token: Some(token),
         })
         .unwrap();
     let ManagerEvent::Offer(upload) = recv(&mut remote).await else {
@@ -2362,13 +2408,29 @@ async fn file_manager_round_trip_never_enters_the_clipboard() {
         matches!(recv(&mut remote).await, ManagerEvent::Message(Msg::Upload{id:2, clip,..}) if clip == upload.clip())
     );
     let entry = &upload.items()[0];
-    let mut data = [0; 3];
-    upload
-        .open(entry.path.clone(), entry.size, entry.mtime)
-        .read(&mut data)
-        .await
-        .unwrap();
-    assert_eq!(&data, b"abc");
+    let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(bytes).into();
+    assert_eq!(
+        upload.sha256(&entry.path, entry.size, entry.mtime).await,
+        Ok(sha)
+    );
+    assert_eq!(
+        upload
+            .sha256(&entry.path, entry.size + 1, entry.mtime)
+            .await,
+        Err(FileError::Changed)
+    );
+    assert!(
+        upload
+            .sha256(&["other".into()], entry.size, entry.mtime)
+            .await
+            .is_err()
+    );
+    check_contents(
+        upload.open(entry.path.clone(), entry.size, entry.mtime),
+        bytes,
+        limit,
+    )
+    .await;
     remote
         .send(Msg::Done {
             id: 2,
@@ -2402,18 +2464,28 @@ async fn file_manager_round_trip_never_enters_the_clipboard() {
         ManagerEvent::Message(Msg::Offered { id: 3, .. })
     ));
     assert!(svc.remote_files(info.sid, clip).is_err());
-    data.fill(0);
-    let mut read = download.open(entry.path.clone(), entry.size, entry.mtime);
-    assert_eq!(read.read(&mut data).await, Ok(3));
-    assert_eq!(&data, b"abc");
+    assert_eq!(
+        download.sha256(&entry.path, entry.size, entry.mtime).await,
+        Ok(sha)
+    );
+    check_contents(
+        download.open(entry.path.clone(), entry.size, entry.mtime),
+        bytes,
+        limit,
+    )
+    .await;
     client.send(Msg::Finish { id: 3 }).unwrap();
     assert!(matches!(
         recv(&mut remote).await,
         ManagerEvent::Message(Msg::Finish { id: 3 })
     ));
     files.revoke_offer(clip);
+    assert_eq!(
+        download.sha256(&entry.path, entry.size, entry.mtime).await,
+        Err(FileError::Expired)
+    );
     let mut read = download.open(entry.path.clone(), entry.size, entry.mtime);
-    assert_eq!(read.read(&mut data).await, Err(FileError::Expired));
+    assert_eq!(read.read(&mut [0]).await, Err(FileError::Expired));
 }
 
 /// 新分配的控制码按来源限量；取回自己原来的控制码不算

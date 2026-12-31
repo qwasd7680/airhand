@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use airhand_proto::files::{FileEntry, FileError, FileKind, FileMsg, WINDOW};
+use airhand_proto::files::{FileEntry, FileError, FileKind, FileMsg, TransferFeatures, WINDOW};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -24,7 +24,7 @@ struct Pair {
     taker: Files,
     /// 取的一方收到的公告
     offers: mpsc::UnboundedReceiver<RemoteOffer>,
-    /// 给的一方的文件消息（测试里偷看）
+    fetches: Arc<Mutex<Vec<(u32, u64, u64)>>>,
     _tasks: Vec<OwnedTask<()>>,
     _conns: (quinn::Connection, quinn::Connection),
 }
@@ -65,8 +65,19 @@ async fn pair(limit: Option<u64>) -> Pair {
         }
     });
     let g = giver.clone();
+    let fetches = Arc::new(Mutex::new(Vec::new()));
+    let requests = fetches.clone();
     let pump_a = tokio::spawn(async move {
         while let Some(m) = from_b.recv().await {
+            if let FileMsg::Fetch {
+                fetch,
+                offset,
+                until,
+                ..
+            } = &m
+            {
+                requests.lock().unwrap().push((*fetch, *offset, *until));
+            }
             g.handle(m);
         }
     });
@@ -78,6 +89,7 @@ async fn pair(limit: Option<u64>) -> Pair {
         giver,
         taker,
         offers,
+        fetches,
         _tasks: vec![
             ga,
             gb,
@@ -87,6 +99,187 @@ async fn pair(limit: Option<u64>) -> Pair {
         ],
         _conns: (a, b),
     }
+}
+
+fn managers(pair: &Pair, batch: Option<u64>, verified: bool) -> (FileChannel, FileChannel) {
+    for files in [&pair.giver, &pair.taker] {
+        files.enable_manager_with_limit(batch);
+        files.negotiate(verified.then_some(TransferFeatures {
+            version: 1,
+            stream: files.0.limit,
+            batch,
+        }));
+    }
+    (pair.giver.manager().unwrap(), pair.taker.manager().unwrap())
+}
+
+async fn manager_offer(channel: &mut FileChannel) -> RemoteOffer {
+    loop {
+        if let ManagerEvent::Offer(offer) =
+            tokio::time::timeout(Duration::from_secs(5), channel.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            return offer;
+        }
+    }
+}
+
+#[tokio::test]
+async fn manager_segments_a_resumed_file_without_gaps_or_double_counting() {
+    let temp = Temp::new("segments");
+    let path = temp.0.join("large.bin");
+    let cap = WINDOW + 11;
+    let start = 77;
+    let len = cap * 2 + start + 123;
+    let bytes = content(len as usize, 3);
+    std::fs::write(&path, &bytes).unwrap();
+    let pair = pair(Some(cap)).await;
+    let (sender, mut receiver) = managers(&pair, Some(len), true);
+    let grant = sender.offer(&[path], || true).unwrap();
+    let offer = manager_offer(&mut receiver).await;
+    let mut file = offer.open(p(&["large.bin"]), len, None);
+    file.seek(start);
+    let got = read_all(&mut file).await.unwrap();
+    assert!(got == bytes[start as usize..]);
+    assert_eq!(
+        *pair.fetches.lock().unwrap(),
+        [
+            (1, start, start + WINDOW),
+            (2, start + cap, start + cap + WINDOW),
+            (3, start + 2 * cap, len),
+        ]
+    );
+    assert_eq!(grant.progress().bytes, len);
+    assert_eq!(grant.progress().state, SendState::Sent);
+    file.seek(cap * 2);
+    assert!(read_all(&mut file).await.unwrap() == bytes[2 * cap as usize..]);
+    assert_eq!(grant.progress().bytes, len);
+}
+
+#[tokio::test]
+async fn manager_never_segments_when_disabled_or_over_the_batch_limit() {
+    let temp = Temp::new("segments-policy");
+    let small = temp.0.join("small");
+    let big = temp.0.join("big");
+    std::fs::write(&small, [0u8; 500]).unwrap();
+    std::fs::write(&big, [1u8; 1501]).unwrap();
+    for (stream, batch, verified) in [
+        (1000, None, true),
+        (1000, Some(3000), false),
+        (0, Some(3000), true),
+        (1000, Some(2000), true),
+    ] {
+        let pair = pair(Some(stream)).await;
+        let (sender, mut receiver) = managers(&pair, batch, verified);
+        let _grant = sender
+            .offer(&[small.clone(), big.clone()], || true)
+            .unwrap();
+        let offer = manager_offer(&mut receiver).await;
+        let mut file = offer.open(p(&["small"]), 500, None);
+        file.seek(499);
+        assert_eq!(read_all(&mut file).await, Err(FileError::TooLarge));
+    }
+}
+
+#[tokio::test]
+async fn manager_retries_a_busy_range_from_the_same_byte_with_a_new_id() {
+    struct BusyOnce(LocalFs, std::sync::atomic::AtomicBool);
+    impl Provider for BusyOnce {
+        fn items(&self) -> Vec<FileEntry> {
+            self.0.items()
+        }
+        fn read_dir(&self, path: &[String]) -> Result<Vec<FileEntry>, FileError> {
+            self.0.read_dir(path)
+        }
+        fn open(
+            &self,
+            path: &[String],
+            offset: u64,
+        ) -> Result<(Box<dyn std::io::Read + Send>, FileEntry), FileError> {
+            if offset == 1_000 && !self.1.swap(true, Ordering::Relaxed) {
+                return Err(FileError::Busy);
+            }
+            self.0.open(path, offset)
+        }
+    }
+    let temp = Temp::new("segments-retry");
+    let path = temp.0.join("data");
+    let data = content(1_901, 9);
+    std::fs::write(&path, &data).unwrap();
+    let pair = pair(Some(1_000)).await;
+    let (_sender, mut receiver) = managers(&pair, Some(2_000), true);
+    let provider = BusyOnce(LocalFs::new(&[path]), Default::default());
+    pair.giver.offer(Arc::new(provider)).unwrap();
+    let offer = manager_offer(&mut receiver).await;
+    let mut file = offer.open(p(&["data"]), data.len() as u64, None);
+    assert_eq!(read_all(&mut file).await.unwrap(), data);
+    assert_eq!(
+        *pair.fetches.lock().unwrap(),
+        [(1, 0, 1_000), (2, 1_000, 1_901), (3, 1_000, 1_901)]
+    );
+}
+
+#[tokio::test]
+async fn manager_rechecks_the_relay_budget_after_a_direct_path_disconnects() {
+    let temp = Temp::new("segments-direct");
+    let path = temp.0.join("data");
+    let payload = content(2_003, 31);
+    std::fs::write(&path, &payload).unwrap();
+    let pair = pair(Some(1_000)).await;
+    let (sender, mut receiver) = managers(&pair, Some(2_000), true);
+    let paths = pair
+        .giver
+        .0
+        .transport
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .paths
+        .clone();
+    // The real loopback QUIC connection can occupy either path slot.
+    let connection = pair._conns.0.clone();
+    let _mirror = paths.attach(connection.clone(), connection.open_uni().await.unwrap());
+    let _grant = sender.offer(&[path], || true).unwrap();
+    let offer = manager_offer(&mut receiver).await;
+    let mut file = offer.open(p(&["data"]), payload.len() as u64, None);
+    let mut first = [0; 1_000];
+    assert_eq!(file.read(&mut first).await.unwrap(), first.len());
+    assert_eq!(first, &payload[..1_000]);
+    paths.detach();
+    assert_eq!(read_all(&mut file).await, Err(FileError::TooLarge));
+}
+
+#[tokio::test]
+#[ignore = "large QUIC loopback transfer for checking the default 50 MiB stream boundary"]
+async fn manager_transports_more_than_fifty_mib() {
+    let temp = Temp::new("segments-50");
+    let path = temp.0.join("large.bin");
+    let cap = 50 << 20;
+    let len = cap + 900_007;
+    let bytes = content(len as usize, 17);
+    std::fs::write(&path, &bytes).unwrap();
+    let pair = pair(Some(cap)).await;
+    let (sender, mut receiver) = managers(&pair, Some(len), true);
+    let grant = sender.offer(&[path], || true).unwrap();
+    let offer = manager_offer(&mut receiver).await;
+    let mut file = offer.open(p(&["large.bin"]), len, None);
+    let mut buf = [0; 98_997];
+    while file.position() < len {
+        let start = file.position() as usize;
+        let n = tokio::time::timeout(Duration::from_secs(5), file.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0 && buf[..n] == bytes[start..start + n]);
+    }
+    assert_eq!(
+        *pair.fetches.lock().unwrap(),
+        [(1, 0, WINDOW), (2, cap, len)]
+    );
+    assert_eq!(grant.progress().bytes, len);
 }
 
 /// 临时目录（测试结束时删掉）

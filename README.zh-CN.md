@@ -24,7 +24,7 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 
 ## DualSense 实验版
 
-本分支基于上游 0.6.0。用 USB 将一只标准 DualSense 接到 Mac，在 Windows 被控端的「设置 → 组件」安装 usbip-win2。两端使用同一版构建后，在 Mac 的远控窗口选择 **更多 → DualSense 原生透传**。手柄麦克风需要单独开启。详见[手柄与真机检查](docs/usage.zh-CN.md#手柄)和[自动打包发布](docs/building.zh-CN.md#dualsense-桌面安装包)。
+本分支基于上游 0.6.0。用 USB 将一只标准 DualSense 接到 Windows 或 macOS 控制端，在 Windows 被控端的「设置 → 组件」安装 usbip-win2。两端使用同一版构建后，在控制端的远控窗口选择 **更多 → DualSense 原生透传**。手柄麦克风需要单独开启。详见[手柄与真机检查](docs/usage.zh-CN.md#手柄)和[自动打包发布](docs/building.zh-CN.md#dualsense-桌面安装包)。
 
 ## 性能
 
@@ -63,7 +63,7 @@ Airhand 是一个**高性能、低延迟**的远程桌面：画面用 GPU 硬件
 - **[Airhand Screen 输出到 OBS](docs/usage.zh-CN.md#airhand-screen-输出到-obs)**：Windows 或 Linux 原生控制端可在会话工具里手动开启。仅将第 0 路画面输出为本机 USB/IP 视频设备，需安装驱动，使用时可能从 GPU 回读画面
 - **USB 视频**：从 Windows 控制端或网页控制台把本机摄像头转发成被控端的 **Airhand Camera**。[使用方法](docs/usage.zh-CN.md#usb-视频)
 - **USB 键鼠**（Windows）：被控端装了 usbip-win2 时，经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 接入虚拟 USB 键盘和鼠标。没装驱动也能照常控制。[详情](docs/usage.zh-CN.md#windows-安装版)
-- **手柄**：Windows、macOS、Linux、浏览器、Android 和 iOS 控制端可经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 把手柄作为有线 Xbox 360 手柄接入 Windows、Linux 被控端，支持震动。Windows 被控端需在[设置 → 组件](docs/usage.zh-CN.md#本机组件)安装 usbip-win2。[详情](docs/usage.zh-CN.md#手柄)
+- **手柄**：Windows、macOS、Linux、浏览器、Android 和 iOS 控制端可经 [airhand-dock](https://github.com/sqlpxc/airhand-dock) 把手柄作为有线 Xbox 360 手柄接入 Windows、Linux 被控端，USB/IP 后端还可选择 Xbox One 模式，支持震动。Windows 被控端需在[设置 → 组件](docs/usage.zh-CN.md#本机组件)安装 usbip-win2。[详情](docs/usage.zh-CN.md#手柄)
 - **会话工具**：原生桌面远控默认双向同步新复制的文字、图片和文件。文件和文件夹在粘贴时传输，也可[在两台远程电脑之间复制](docs/usage.zh-CN.md#复制粘贴文件)，无需先保存到控制端。可切换显示器或拼接最多四路画面、发送快捷键、调整画质
 - **默认安全**：会话端到端加密，中转服务器看不到画面和键盘输入；第一次连接要输入对方共享面板上的配对码（不经过服务器），之后认得出对方的身份；TLS 1.3 + 证书指纹固定，控制码防暴力猜测；被控端随时能看到谁连着，一键断开
 - **身份分开保存**：被控端把控制码和配对记录写入 `config.toml`。每个用户的控制端身份、信任的中转服务器和已保存设备另存到 `profile.dat`。见[配置文件](docs/usage.zh-CN.md#配置文件)和[卸载](docs/usage.zh-CN.md#卸载)

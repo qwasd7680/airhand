@@ -162,9 +162,9 @@ jobs:
             cat downloads.md
             echo "- [SHA256SUMS.txt](https://github.com/$GH_REPO/releases/download/$TAG/SHA256SUMS.txt)"
             echo ""
-            echo "Use the same build on both ends. On Windows install usbip-win2 under Settings → Components. On macOS connect one wired DualSense, then choose More → DualSense USB. Microphone forwarding is opt-in. The macOS app is not notarized."
+            echo "Use the same build on both ends. Install usbip-win2 on the Windows host under Settings → Components. Connect one standard wired DualSense to your Windows PC or Mac and choose More → DualSense USB. For Xbox One emulation, choose More → Xbox One, then Forward gamepad. Xbox 360 remains the default. Microphone forwarding is opt-in. The macOS app is not notarized."
             echo ""
-            echo "两端请使用同一版本。Windows 在「设置 → 组件」安装 usbip-win2。Mac 用 USB 连接一只标准 DualSense，在远控窗口「更多」中开启原生透传。手柄麦克风默认关闭。升级 0.6 前请备份旧配置。"
+            echo "两端请使用同一版本。Windows 被控端在「设置 → 组件」安装 usbip-win2。Windows 或 Mac 控制端用 USB 连接一只标准 DualSense，在「更多」中开启原生透传。使用 Xbox One 模式时，在「更多」中选中 Xbox One，再点「转发手柄」。默认仍为 Xbox 360。手柄麦克风默认关闭。升级 0.6 前请备份旧配置。"
           } > notes.md
       - name: Publish the selected commit
         env:

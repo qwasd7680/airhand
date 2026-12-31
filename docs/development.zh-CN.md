@@ -148,7 +148,14 @@ clang -std=gnu11 -fobjc-arc -fblocks desktop/tests/dualsense-playback.m \
 
 真机测试会先发送普通或增强震动，再发停止包，随后直接播放 ch2 或 ch3 的触觉音频。比较每段和静止时的加速度变化均方根值。应当看到 HID 和两个 PCM 段都明显高于静止值。此测试不经过 Windows 或网络。
 
-在 Mac 上启用原生透传，保持会话处于前台。在 Windows 被控端执行以下检查。安装 [uv](https://docs.astral.sh/uv/) 后，在游戏和 Steam 退出时分别运行前两条命令。第三条命令只观察手柄播放设备，运行期间在 Steam 中点“呼叫”或在游戏里触发震动。
+在 Windows 控制端也可以直接验证 USB 真机。关闭原生透传，静置一只 USB 手柄。第一条测试会读取 HID 特征报告并短震，比较静止、传统震动、增强震动和两路 PCM 的加速度变化。第二条测试仅在允许录音时运行，会打开手柄麦克风约 300 毫秒，只统计帧数，随后丢弃音频。
+
+```powershell
+cargo test --manifest-path desktop/Cargo.toml windows_wired_haptics -- --ignored --nocapture
+cargo test --manifest-path desktop/Cargo.toml windows_wired_microphone -- --ignored --nocapture
+```
+
+在 Windows 被控端验证远程效果时，从控制端启用原生透传并保持会话在前台。安装 [uv](https://docs.astral.sh/uv/) 后，在游戏和 Steam 退出时分别运行前两条命令。第三条命令只观察手柄播放设备，运行期间在 Steam 中点“呼叫”或在游戏里触发震动。
 
 ```powershell
 uv run tools/probe-dualsense.py hid

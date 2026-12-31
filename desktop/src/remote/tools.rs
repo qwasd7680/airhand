@@ -11,7 +11,7 @@ use raw_window_handle::HasWindowHandle;
 #[cfg(windows)]
 use {airhand_player::camera::Camera, airhand_proto::session::CameraState};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod dualsense;
 mod menu;
 pub(super) use menu::{button, caption, command, divider, grid, link, section_label, setting};
@@ -67,9 +67,11 @@ pub(super) struct Tools {
     usb_missing: [bool; 3],
     microphone: Option<Microphone>,
     mic_generation: u32,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     dualsense: dualsense::DualSense,
     pads_available: bool,
+    xbox_one_available: bool,
+    xbox_one: bool,
     pub gamepads: Option<Gamepads>,
     #[cfg(not(windows))]
     gaming_task: Option<Task<()>>,
@@ -113,8 +115,9 @@ impl Tools {
         // Late failures from stopped capture workers must not affect even the
         // first device started after a new host grant on this same connection.
         *self = Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             dualsense: self.dualsense.cleared(),
+            xbox_one: self.xbox_one,
             mic_generation: self.mic_generation.wrapping_add(1),
             #[cfg(windows)]
             camera_generation: self.camera_generation.wrapping_add(1),
@@ -122,8 +125,12 @@ impl Tools {
         };
     }
 
+    fn gamepad_model(&self) -> Option<bool> {
+        (self.xbox_one_available && self.xbox_one).then_some(true)
+    }
+
     pub(super) fn pad_active(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.dualsense.active() {
             return true;
         }
@@ -131,7 +138,7 @@ impl Tools {
     }
 
     pub(super) fn capture_active(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.dualsense.active() {
             return true;
         }
@@ -149,7 +156,7 @@ impl Tools {
     }
 
     pub(super) fn more_action(&self) -> (&'static str, &'static str) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.dualsense.active() {
             return if self.dualsense.microphone_enabled() {
                 (
@@ -190,8 +197,39 @@ impl Remote {
         let interactive = self.interactive();
         let mut actions = Vec::new();
         if interactive && self.in_control_mode() {
-            actions.extend(self.gamepad_button(sid, stop_only, cx));
-            #[cfg(target_os = "macos")]
+            if let Some(button) = self.gamepad_button(sid, stop_only, cx) {
+                actions.push(button);
+                if !stop_only && self.tools.xbox_one_available {
+                    let on = self.tools.xbox_one;
+                    actions.push(
+                        help(
+                            command(cx, "xbox-one", "gamepad-2", "Xbox One", on).toggled(on),
+                            tr(
+                                "选择 Xbox One 模式，关闭恢复 Xbox 360。切换时重新接入手柄。",
+                                "Switch all forwarded pads to Xbox One. Turn off for Xbox 360.",
+                            ),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.sid() != Some(sid)
+                                || !this.tools.xbox_one_available
+                                || !this.tools.pads_available
+                                || this.tools.xbox_one != on
+                            {
+                                return;
+                            }
+                            w.focus(&this.focus, cx);
+                            this.tools.xbox_one = !on;
+                            // Stop the old worker before taking a fresh snapshot, even for idle pads.
+                            if this.tools.gamepads.take().is_some() {
+                                this.start_input(w, GameInput::Pads, cx);
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+            }
+            #[cfg(any(windows, target_os = "macos"))]
             self.dualsense_buttons(sid, stop_only, &mut actions, cx);
             if self.tools.mic_available && (!stop_only || self.tools.microphone.is_some()) {
                 let on = self.tools.microphone.is_some();
@@ -765,10 +803,12 @@ impl Remote {
         }
     }
 
-    pub(super) fn gamepad_status(&mut self, state: GamepadSupport) {
+    pub(super) fn gamepad_status(&mut self, state: GamepadSupport, xbox_one: bool) {
+        self.tools.xbox_one_available = xbox_one;
+        self.tools.xbox_one &= xbox_one;
         self.tools.usb_missing[2] = state == GamepadSupport::NoDriver;
         self.tools.pads_available = matches!(state, GamepadSupport::Ready | GamepadSupport::Failed);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if state != GamepadSupport::Ready {
             self.revoke_dualsense();
         }
@@ -784,7 +824,7 @@ impl Remote {
     }
 
     fn gamepad_button(&self, sid: u32, stop_only: bool, cx: &mut Context<Self>) -> Option<Button> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.tools.dualsense.active() {
             return None;
         }
@@ -908,7 +948,16 @@ impl Remote {
             let _ = controller.service.command(Command::Input { sid, events });
         };
         if kind == GameInput::Pads {
-            self.tools.gamepads = Some(Gamepads::start(parent, send)?);
+            // Keep the model with this worker, including its final neutral snapshot.
+            let model = self.tools.gamepad_model();
+            self.tools.gamepads = Some(Gamepads::start(parent, move |mut events| {
+                for event in &mut events {
+                    if let InputEvent::Gamepad { xbox_one, .. } = event {
+                        *xbox_one = model;
+                    }
+                }
+                send(events);
+            })?);
             return Ok(());
         }
         let scale = w.scale_factor();
@@ -1031,5 +1080,23 @@ impl Remote {
             pads.poll()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tools;
+
+    #[test]
+    fn xbox_one_requires_host_capability_and_user_choice() {
+        let mut tools = Tools::default();
+        tools.xbox_one_available = true;
+        assert_eq!(tools.gamepad_model(), None);
+        tools.xbox_one = true;
+        assert_eq!(tools.gamepad_model(), Some(true));
+        tools.clear_offers();
+        assert_eq!(tools.gamepad_model(), None);
+        tools.xbox_one_available = true;
+        assert_eq!(tools.gamepad_model(), Some(true));
     }
 }

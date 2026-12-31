@@ -100,8 +100,11 @@ impl Remote {
         }) {
             self.dualsense_status(generation, Some(error.to_string()));
         } else {
+            // Windows uses the window activation, visibility and blur observers.
+            #[cfg(target_os = "macos")]
             self.poll_gaming(w, cx);
         }
+        cx.notify();
     }
 
     pub(super) fn dualsense_buttons(

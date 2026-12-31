@@ -100,8 +100,8 @@ impl Pads {
                 }
                 InputEvent::ReleaseAll => {
                     for (pad, s) in (0..).zip(&mut self.0) {
-                        if s.is_some() {
-                            *s = Some(at_rest(pad));
+                        if let Some(InputEvent::Gamepad { xbox_one, .. }) = s {
+                            *s = Some(at_rest(pad, *xbox_one));
                         }
                     }
                 }
@@ -112,15 +112,17 @@ impl Pads {
 
     /// 不在原位的手柄（[`Sender::refresh_pads`] 再说一次的）
     fn held(&self) -> impl Iterator<Item = &InputEvent> {
-        self.0
-            .iter()
-            .zip(0..)
-            .filter_map(|(s, pad)| s.as_ref().filter(|s| **s != at_rest(pad)))
+        self.0.iter().zip(0..).filter_map(|(s, pad)| match s {
+            Some(e @ InputEvent::Gamepad { xbox_one, .. }) if *e != at_rest(pad, *xbox_one) => {
+                Some(e)
+            }
+            _ => None,
+        })
     }
 }
 
 /// 第 `pad` 个手柄在原位：什么也没按，摇杆在正中
-fn at_rest(pad: u8) -> InputEvent {
+fn at_rest(pad: u8, xbox_one: Option<bool>) -> InputEvent {
     InputEvent::Gamepad {
         pad,
         buttons: 0,
@@ -130,6 +132,7 @@ fn at_rest(pad: u8) -> InputEvent {
         left_y: 0,
         right_x: 0,
         right_y: 0,
+        xbox_one,
     }
 }
 
@@ -789,6 +792,7 @@ mod tests {
                 left_y: 0,
                 right_x: 0,
                 right_y: 0,
+                xbox_one: None,
             }])
         };
         for x in 0..100 {
@@ -819,7 +823,22 @@ mod tests {
             left_y: 0,
             right_x: 0,
             right_y: 0,
+            xbox_one: None,
         }
+    }
+
+    #[test]
+    fn release_keeps_the_virtual_model_without_refreshing_idle_pads() {
+        let mut pads = Pads::default();
+        let mut pressed = gamepad(0, 0x1000, 0);
+        if let InputEvent::Gamepad { xbox_one, .. } = &mut pressed {
+            *xbox_one = Some(true);
+        }
+        pads.saw(std::slice::from_ref(&pressed));
+        assert_eq!(pads.held().next(), Some(&pressed));
+        pads.saw(&[InputEvent::ReleaseAll]);
+        assert_eq!(pads.0[0], Some(at_rest(0, Some(true))));
+        assert!(pads.held().next().is_none());
     }
 
     /// 丢掉排着的输入时，补的"释放所有按键"后面跟着丢掉的"拔掉了"和每个手柄现在的样子：被控端放回原位之后，

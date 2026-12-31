@@ -476,7 +476,7 @@ struct Sound {
 }
 
 pub struct Media {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     dualsense: airhand_link::controller::dualsense::Port,
     tx: Updates,
     cursor_budget: Arc<Semaphore>,
@@ -491,7 +491,7 @@ impl Media {
         (
             Arc::new(Self {
                 tx,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 dualsense: airhand_link::controller::dualsense::Port::new(
                     crate::gaming::dualsense::run,
                 ),
@@ -652,7 +652,7 @@ impl Media {
 }
 
 impl SessionUi for Media {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn dualsense(&self) -> Option<&airhand_link::controller::dualsense::Port> {
         Some(&self.dualsense)
     }

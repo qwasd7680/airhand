@@ -20,6 +20,7 @@ pub fn transfer_token() -> [u8; 16] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferPolicy {
     pub verified: bool,
+    pub resume_scope: Option<[u8; 16]>,
     pub direct: bool,
     pub relay_limit: Option<u64>,
     pub segment: Option<u64>,
@@ -104,17 +105,34 @@ pub enum ManagerEvent {
     Offer(RemoteOffer),
 }
 
+#[derive(Clone, Copy)]
+struct Negotiated {
+    limits: Limits,
+    peer_scope: Option<[u8; 16]>,
+    stream_extensions: bool,
+}
+
 pub(super) struct Inbox {
     tx: Mutex<Option<mpsc::Sender<ManagerEvent>>>,
     rx: Mutex<Option<mpsc::Receiver<ManagerEvent>>>,
     peer: [u8; 32],
     features: TransferFeatures,
-    negotiated: OnceLock<Option<Limits>>,
+    local_scope: OnceLock<[u8; 16]>,
+    negotiated: OnceLock<Option<Negotiated>>,
     rate: AtomicU64,
     pub(super) hashes: digest::Hashes,
 }
 
 impl Inbox {
+    fn hello(&self) -> TransferFeatures {
+        // The host binds its worker's account before the first reply. Without
+        // that binding the scope is deliberately valid for one channel only.
+        TransferFeatures {
+            resume_scope: Some(*self.local_scope.get_or_init(transfer_token)),
+            ..self.features
+        }
+    }
+
     pub(super) fn close(&self) {
         self.hashes.close();
         self.tx.lock().unwrap().take();
@@ -150,7 +168,10 @@ impl Files {
                     stream: self.0.limit,
                     batch,
                     auto_segment: true,
+                    resume_scope: None,
+                    stream_extensions: true,
                 },
+                local_scope: OnceLock::new(),
                 negotiated: OnceLock::new(),
                 rate: AtomicU64::new(0),
                 hashes: Default::default(),
@@ -160,13 +181,34 @@ impl Files {
         });
     }
 
+    /// Must precede the first reply. Never change the account of a live channel.
+    pub fn bind_resume_scope(&self, scope: [u8; 16]) -> Result<(), FileError> {
+        self.0
+            .manager
+            .get()
+            .ok_or(FileError::Invalid)?
+            .local_scope
+            .set(scope)
+            .map_err(|_| FileError::Invalid)
+    }
+
+    pub fn accepts_resume(&self, scope: [u8; 16]) -> bool {
+        self.0.negotiated().is_some_and(|n| n.peer_scope.is_some())
+            && self.0.manager.get().and_then(|i| i.local_scope.get()) == Some(&scope)
+    }
+
     /// Bind the first ordered directory request and reply to one immutable
     /// stream geometry. An unsupported peer keeps the original wire rules.
     pub(super) fn negotiate(&self, features: Option<TransferFeatures>) {
         if let Some(inbox) = self.0.manager.get() {
-            inbox
-                .negotiated
-                .get_or_init(|| features.and_then(|peer| Limits::agree(inbox.features, peer)));
+            inbox.negotiated.get_or_init(|| {
+                let peer = features?;
+                Some(Negotiated {
+                    limits: Limits::agree(inbox.features, peer)?,
+                    peer_scope: peer.resume_scope,
+                    stream_extensions: inbox.features.stream_extensions && peer.stream_extensions,
+                })
+            });
         }
     }
 
@@ -214,7 +256,7 @@ impl Files {
             .peer
             .send(FileMsg::Manager(
                 msg,
-                self.0.manager.get().map(|inbox| inbox.features),
+                self.0.manager.get().map(Inbox::hello),
             ))
             .then_some(())
             .ok_or(FileError::Busy)
@@ -229,8 +271,16 @@ impl Files {
 }
 
 impl Inner {
-    fn limits(&self) -> Option<Limits> {
+    fn negotiated(&self) -> Option<Negotiated> {
         *self.manager.get()?.negotiated.get()?
+    }
+
+    fn limits(&self) -> Option<Limits> {
+        Some(self.negotiated()?.limits)
+    }
+
+    pub(super) fn stream_extensions(&self) -> bool {
+        self.negotiated().is_some_and(|n| n.stream_extensions)
     }
 
     pub(super) fn verified(&self) -> bool {
@@ -279,6 +329,7 @@ impl FileChannel {
         let inner = &self.files.0;
         TransferPolicy {
             verified: self.files.verified(),
+            resume_scope: inner.negotiated().and_then(|n| n.peer_scope),
             direct: inner.direct_files(),
             relay_limit: inner.batch_limit(),
             segment: inner.segment_limit(),
@@ -321,7 +372,22 @@ impl FileChannel {
         paths: &[PathBuf],
         active: impl Fn() -> bool,
     ) -> Result<FileSend, FileError> {
+        self.offer_checked(paths, &OnceLock::new(), active)
+    }
+
+    /// Freeze the full selection before exposing any paths to the other end.
+    /// The caller keeps this digest across retries, including a fresh session.
+    pub fn offer_checked(
+        &self,
+        paths: &[PathBuf],
+        manifest: &OnceLock<[u8; 32]>,
+        active: impl Fn() -> bool,
+    ) -> Result<FileSend, FileError> {
         let selection = Selection::snapshot(paths, || active() && !self.files.0.is_closed(), true)?;
+        let current = selection.manifest();
+        if manifest.get_or_init(|| current) != &current {
+            return Err(FileError::Changed);
+        }
         if !active() {
             return Err(FileError::Expired);
         }
@@ -340,6 +406,8 @@ mod tests {
             stream,
             batch,
             auto_segment: true,
+            resume_scope: Some([1; 16]),
+            stream_extensions: true,
         };
         for (a, b, segment, batch) in [
             (features(None, None), features(None, None), None, None),

@@ -12,6 +12,30 @@ pub(super) struct Account {
     #[cfg(windows)]
     token: Option<user_process::Owned>,
     pub(super) home: PathBuf,
+    pub(super) scope: [u8; 16],
+}
+
+// A machine-wide host key survives user switches and process restarts. Keep
+// the actual profile path and Windows logon ID private to this process.
+fn scope(home: &std::path::Path, logon: u64) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    static PROCESS: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(rand::random);
+    let digest = Sha256::new()
+        .chain_update(*PROCESS)
+        .chain_update(logon.to_le_bytes())
+        .chain_update(home.as_os_str().as_encoded_bytes())
+        .finalize();
+    digest[..16].try_into().unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn resume_scope_is_stable_only_within_one_profile_and_logon() {
+    let home = std::path::Path::new("Alice");
+    let original = scope(home, 1);
+    assert_eq!(original, scope(home, 1));
+    assert_ne!(original, scope(home, 2));
+    assert_ne!(original, scope(std::path::Path::new("Bob"), 1));
 }
 
 impl Account {
@@ -23,7 +47,10 @@ impl Account {
             home.is_absolute() && home.parent().is_some(),
             "invalid home"
         );
-        Ok(Self { home })
+        Ok(Self {
+            scope: scope(&home, 0),
+            home,
+        })
     }
 
     #[cfg(windows)]
@@ -32,7 +59,8 @@ impl Account {
         use std::os::windows::ffi::OsStringExt;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Security::{
-            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_STATISTICS, TokenElevation,
+            TokenStatistics,
         };
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         use windows::Win32::UI::Shell::GetUserProfileDirectoryW;
@@ -60,6 +88,18 @@ impl Account {
             )?;
         }
         anyhow::ensure!(elevation.TokenIsElevated == 0, "elevated file access");
+        let mut stats = TOKEN_STATISTICS::default();
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenStatistics,
+                Some((&raw mut stats).cast()),
+                size_of_val(&stats) as u32,
+                &mut len,
+            )?;
+        }
+        let luid = stats.AuthenticationId;
+        let logon = ((luid.HighPart as u64) << 32) | u64::from(luid.LowPart);
         let mut profile = vec![0u16; 32768];
         let mut len = profile.len() as u32;
         unsafe {
@@ -74,6 +114,7 @@ impl Account {
         );
         Ok(Self {
             token: service.then_some(token),
+            scope: scope(&home, logon),
             home,
         })
     }
@@ -106,6 +147,7 @@ impl Account {
         Self {
             #[cfg(windows)]
             token: None,
+            scope: scope(&home, 0),
             home,
         }
     }

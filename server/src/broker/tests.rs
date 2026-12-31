@@ -2363,6 +2363,9 @@ async fn check_manager_session(limit: u64, bytes: &[u8]) {
     assert!(svc.file_manager(info.sid).is_none());
     let files = session.files.as_ref().unwrap();
     let mut remote = files.manager().unwrap();
+    let scope = [42; 16];
+    files.bind_resume_scope(scope).unwrap();
+    assert!(!files.accepts_resume(scope));
     assert!(!client.policy().verified);
     assert_eq!(client.policy().relay_limit, Some(limit));
     let dir = vec!["Downloads".to_owned()];
@@ -2385,6 +2388,10 @@ async fn check_manager_session(limit: u64, bytes: &[u8]) {
         ManagerEvent::Message(Msg::Listing { id: 1, .. })
     ));
     assert!(client.policy().verified && remote.policy().verified);
+    assert_eq!(client.policy().resume_scope, Some(scope));
+    assert!(files.accepts_resume(scope));
+    assert!(!files.accepts_resume([7; 16]));
+    assert_eq!(files.bind_resume_scope([7; 16]), Err(FileError::Invalid));
     assert_eq!(client.policy().segment, Some(limit));
     assert_eq!(client.policy().relay_limit, Some(batch));
     let token = airhand_link::files::transfer_token();
@@ -2399,6 +2406,7 @@ async fn check_manager_session(limit: u64, bytes: &[u8]) {
             dir,
             clip: grant.clip(),
             token: Some(token),
+            resume: None,
         })
         .unwrap();
     let ManagerEvent::Offer(upload) = recv(&mut remote).await else {

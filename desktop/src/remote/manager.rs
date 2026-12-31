@@ -222,8 +222,8 @@ impl Resume {
     pub(super) fn notice(&self) -> Option<String> {
         self.queue.busy().then(|| {
             tr(
-                "正在重新连接。确认设备身份和续传支持后，将重试未完成的传输。",
-                "Reconnecting. Transfers will resume after device and capability checks.",
+                "正在重新连接。确认设备、登录用户和续传支持后，将重试未完成的传输。",
+                "Reconnecting. Transfers will resume after device, account and capability checks.",
             )
             .to_owned()
         })
@@ -360,9 +360,11 @@ impl Manager {
 
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Listed { id, entries } => {
+            Event::Listed { id, entries }
+                if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) =>
+            {
                 self.remote.complete(id, Ok(entries));
-                self.restore_transfers();
+                self.restore_transfers(true);
             }
             Event::Finished { id, .. }
                 if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) =>
@@ -374,7 +376,7 @@ impl Manager {
                 if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) =>
             {
                 self.remote.complete(id, Err(reason));
-                self.restore_transfers();
+                self.restore_transfers(false);
             }
             Event::Cancelled { id } if self.remote.pending.as_ref().is_some_and(|p| p.0 == id) => {
                 self.remote.pending = None;
@@ -391,10 +393,11 @@ impl Manager {
         cx.notify();
     }
 
-    fn restore_transfers(&mut self) {
+    fn restore_transfers(&mut self, listed: bool) {
         let client = &self.client;
-        self.queue
-            .restore(&mut self.next, |id, action| client.submit(id, action));
+        self.queue.restore(listed, &mut self.next, |id, action| {
+            client.submit(id, action)
+        });
     }
 
     // A remote List is a FIFO request too. Putting one behind every upload

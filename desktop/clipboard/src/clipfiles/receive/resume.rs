@@ -78,6 +78,8 @@ pub(super) struct Receipt {
 struct Checkpoint {
     touched: Instant,
     manifest: Hash,
+    // Roots publish in order. At most one uncommitted tree has been listed.
+    tree: Option<Hash>,
     receipt: Receipt,
     parts: HashMap<Hash, Part>,
     dir: Option<PathBuf>,
@@ -122,12 +124,9 @@ pub fn discard_partial(dest: &Path, resume_id: Hash, upload: bool) {
         upload,
     };
     let mut cache = CACHE.lock().unwrap();
-    let Some(Some(state)) = cache.get(&key) else {
+    let Some(Some(_)) = cache.get(&key) else {
         return;
     };
-    if state.dir.is_none() {
-        return;
-    }
     let state = cache.insert(key.clone(), None).flatten().unwrap();
     drop(cache);
     state.store(key, false);
@@ -141,7 +140,8 @@ fn fingerprint(path: &[String], entry: &FileEntry) -> Hash {
     }
     hash.update(entry.kind.code().to_le_bytes());
     hash.update(entry.size.to_le_bytes());
-    hash.update(entry.mtime.unwrap_or(u64::MAX).to_le_bytes());
+    hash.update([entry.mtime.is_some() as u8]);
+    hash.update(entry.mtime.unwrap_or_default().to_le_bytes());
     hash.finalize().into()
 }
 
@@ -149,6 +149,12 @@ fn manifest(items: &[FileEntry]) -> Hash {
     let mut hash = Sha256::new();
     for item in items {
         hash.update(fingerprint(&item.path, item));
+        if let Some(target) = &item.target {
+            hash.update((target.len() as u64).to_le_bytes());
+            hash.update(target.as_bytes());
+        } else {
+            hash.update(u64::MAX.to_le_bytes());
+        }
     }
     hash.finalize().into()
 }
@@ -252,7 +258,9 @@ impl Checkpoint {
             self.journal.take();
         }
         let mut cache = CACHE.lock().unwrap();
-        if self.receipt.processed != 0 || (keep_parts && self.dir.is_some()) {
+        // A retry can arrive after the offer or tree was accepted but before
+        // the first file opened. Preserve the snapshot even without a part.
+        if self.receipt.processed != 0 || keep_parts {
             cache.insert(key, Some(self));
         } else {
             cache.remove(&key);
@@ -293,7 +301,12 @@ pub(super) struct Attempt<'a> {
 }
 
 impl<'a> Attempt<'a> {
-    fn begin(key: Key, items: &[FileEntry], checking: &'a dyn Fn(bool)) -> Result<Self> {
+    fn begin(
+        key: Key,
+        items: &[FileEntry],
+        require_checkpoint: bool,
+        checking: &'a dyn Fn(bool),
+    ) -> Result<Self> {
         let manifest = manifest(items);
         let mut cache = CACHE.lock().unwrap();
         if matches!(cache.get(&key), Some(None)) {
@@ -309,6 +322,15 @@ impl<'a> Attempt<'a> {
             })
             .filter_map(|(_, r)| r)
             .collect();
+        // An absent receipt is ambiguous after a restart, eviction or expiry.
+        // Check under the reservation lock, before admitting any new key.
+        if require_checkpoint && !cache.contains_key(&key) {
+            drop(cache);
+            for mut record in stale {
+                record.clean();
+            }
+            return Err(transfer::remote_error(FileError::Expired, false));
+        }
         if cache.len() >= MAX_RECEIPTS && !cache.contains_key(&key) {
             let oldest = cache
                 .iter()
@@ -337,6 +359,7 @@ impl<'a> Attempt<'a> {
         }
         let mut state = previous.unwrap_or_else(|| Checkpoint {
             manifest,
+            tree: None,
             touched: Instant::now(),
             receipt: Receipt::default(),
             parts: HashMap::new(),
@@ -361,6 +384,17 @@ impl<'a> Attempt<'a> {
 
     pub fn receipt(&self) -> Receipt {
         self.state.borrow().receipt
+    }
+
+    /// The offer describes only top-level items. Compare the complete recursive
+    /// listing before accepting any data, including files added deep in a tree.
+    pub fn check_tree(&self, entries: &[FileEntry]) -> Result<()> {
+        let current = manifest(entries);
+        let mut state = self.state.borrow_mut();
+        if *state.tree.get_or_insert(current) != current {
+            return Err(transfer::remote_error(FileError::Changed, false));
+        }
+        Ok(())
     }
 
     /// Keep parts out of the final tree until every entry in this root
@@ -494,6 +528,7 @@ impl<'a> Attempt<'a> {
         self.guard.replace(None);
         let mut state = self.state.borrow_mut();
         state.receipt = receipt;
+        state.tree = None;
         state.clean();
     }
 
@@ -509,21 +544,24 @@ impl<'a> Attempt<'a> {
 
 /// The same scoped task ID may be reoffered after reconnect. Explicit cancel
 /// sends a value; dropping the sender means the connection disappeared.
+/// Set the second element of `resume` when a previous attempt could have
+/// published any item. Such a retry must never start from an empty receipt.
 pub fn save_resumable(
     offer: RemoteOffer,
     dest: &Path,
     cancel: oneshot::Receiver<()>,
     progress: impl FnMut(u64, Option<u64>),
     controller: Option<bool>,
-    resume_id: Hash,
+    resume: (Hash, bool),
     checking: impl FnMut(bool),
 ) -> Result<Option<(usize, usize)>> {
-    if !offer.verified() {
-        return super::save_session(offer, dest, cancel, progress, controller);
-    }
+    let (resume_id, require_checkpoint) = resume;
     let zh = controller.unwrap_or(false);
-    if !offer.is_current() {
-        return Err(transfer::remote_error(FileError::Closed, zh));
+    if !offer.verified() {
+        if require_checkpoint {
+            return Err(transfer::remote_error(FileError::Expired, zh));
+        }
+        return super::save_session(offer, dest, cancel, progress, controller);
     }
     ensure!(
         !offer.items().is_empty() && offer.image().is_none(),
@@ -541,7 +579,11 @@ pub fn save_resumable(
             dest: dest.canonicalize()?,
             upload: controller.is_none(),
         };
-        let attempt = Attempt::begin(key, offer.items(), &check)?;
+        let attempt = Attempt::begin(key, offer.items(), require_checkpoint, &check)?;
+        if !offer.is_current() {
+            attempt.finish(true);
+            return Err(transfer::remote_error(FileError::Closed, zh));
+        }
         let result = tokio::select! {
             biased;
             signal = cancel => match signal {

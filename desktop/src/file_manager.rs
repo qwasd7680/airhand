@@ -4,12 +4,11 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use airhand_clipboard::clipfiles::{local_name, receive};
-pub use airhand_link::files::transfer_token;
 use airhand_link::files::{FileChannel, ManagerEvent, RemoteOffer, SendState, TransferPolicy};
 use airhand_proto::files::{
     FileEntry, FileError, FileKind, MAX_OFFER, MAX_TREE, ManagerMsg as Msg, PAGE, valid_name,
@@ -18,6 +17,62 @@ use airhand_proto::files::{
 use tokio::sync::oneshot;
 
 use crate::ui::tr;
+
+/// The worker and the reconnect queue must observe the same immutable
+/// selection and know whether a request could already have published files.
+#[derive(Debug, Clone)]
+pub struct TransferToken {
+    id: [u8; 16],
+    state: Arc<TransferState>,
+}
+
+#[derive(Debug, Default)]
+struct TransferState {
+    manifest: OnceLock<[u8; 32]>,
+    checkpoint: OnceLock<Checkpoint>,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+struct Checkpoint {
+    scope: Option<[u8; 16]>,
+    key: [u8; 32],
+}
+
+impl From<[u8; 16]> for TransferToken {
+    fn from(id: [u8; 16]) -> Self {
+        Self {
+            id,
+            state: Arc::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<[u8; 16]> for TransferToken {
+    fn eq(&self, other: &[u8; 16]) -> bool {
+        self.id == *other
+    }
+}
+
+pub fn transfer_token() -> TransferToken {
+    airhand_link::files::transfer_token().into()
+}
+
+impl TransferToken {
+    fn resume(&self, current: Option<Checkpoint>) -> Result<bool, FileError> {
+        match self.state.checkpoint.get() {
+            None => Ok(false),
+            Some(previous) if Some(*previous) == current => Ok(true),
+            Some(_) => Err(FileError::Expired),
+        }
+    }
+
+    fn remember(&self, checkpoint: Option<Checkpoint>) {
+        if let Some(checkpoint) = checkpoint {
+            self.state.checkpoint.get_or_init(|| checkpoint);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -34,12 +89,12 @@ pub enum Action {
         new_name: String,
     },
     Upload {
-        token: [u8; 16],
+        token: TransferToken,
         dir: Vec<String>,
         paths: Vec<PathBuf>,
     },
     Download {
-        token: [u8; 16],
+        token: TransferToken,
         dir: Vec<String>,
         names: Vec<String>,
         dest: PathBuf,
@@ -50,6 +105,7 @@ pub enum Action {
 pub enum Event {
     Policy {
         verified: bool,
+        resume_scope: Option<[u8; 16]>,
         direct: bool,
         relay_limit: Option<u64>,
         segment: Option<u64>,
@@ -102,6 +158,7 @@ impl From<TransferPolicy> for Event {
     fn from(p: TransferPolicy) -> Self {
         Self::Policy {
             verified: p.verified,
+            resume_scope: p.resume_scope,
             direct: p.direct,
             relay_limit: p.relay_limit,
             segment: p.segment,
@@ -118,14 +175,50 @@ fn retry_delay(action: &Action, error: FileError, verified: bool, attempt: u8) -
         .then(|| Duration::from_millis(500 << attempt))
 }
 
+enum Work {
+    Run(u64, Action, oneshot::Receiver<()>),
+    Discard(Action),
+}
+
+impl Action {
+    fn token(&self) -> Option<&TransferToken> {
+        match self {
+            Self::Upload { token, .. } | Self::Download { token, .. } => Some(token),
+            _ => None,
+        }
+    }
+
+    fn discard(&self, channel: &FileChannel) {
+        let Some(checkpoint) = self.token().and_then(|t| t.state.checkpoint.get()) else {
+            return;
+        };
+        match self {
+            Self::Download { dest, .. } => receive::discard_partial(dest, checkpoint.key, false),
+            Self::Upload { dir, token, .. } => {
+                if let Some(scope) = checkpoint.scope
+                    && channel.policy().resume_scope == Some(scope)
+                    && channel.resume_id(token.id) == Some(checkpoint.key)
+                {
+                    let _ = channel.send(Msg::Discard {
+                        dir: dir.clone(),
+                        token: token.id,
+                        scope,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct Client {
-    submit: mpsc::SyncSender<(u64, Action, oneshot::Receiver<()>)>,
+    submit: mpsc::SyncSender<Work>,
     pending: Pending,
 }
 
 impl Client {
     pub fn start(mut channel: FileChannel) -> (Self, async_channel::Receiver<Event>) {
-        let (submit, jobs) = mpsc::sync_channel::<(u64, Action, oneshot::Receiver<()>)>(128);
+        let (submit, jobs) = mpsc::sync_channel::<Work>(128);
         let (events, rx) = async_channel::unbounded();
         let pending = Pending::default();
         let live = pending.clone();
@@ -141,7 +234,11 @@ impl Client {
                         previous = Some(policy);
                     }
                     let (id, action, mut cancel) = match jobs.recv_timeout(Duration::from_secs(1)) {
-                        Ok(job) => job,
+                        Ok(Work::Run(id, action, cancel)) => (id, action, cancel),
+                        Ok(Work::Discard(action)) => {
+                            action.discard(&channel);
+                            continue;
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) if !channel.closed() => continue,
                         Err(_) => break,
                     };
@@ -150,7 +247,9 @@ impl Client {
                     }
                     let active = || live.lock().unwrap().get(&id).is_some_and(Option::is_some);
                     if !active() {
-                        live.lock().unwrap().remove(&id);
+                        if matches!(live.lock().unwrap().remove(&id), Some(None)) {
+                            action.discard(&channel);
+                        }
                         let _ = events.try_send(Event::Cancelled { id });
                         continue;
                     }
@@ -176,9 +275,12 @@ impl Client {
                         if !active() || channel.closed() {
                             break result;
                         }
-                        let Some(delay) =
-                            retry_delay(&action, error, channel.policy().verified, attempt)
-                        else {
+                        let Some(delay) = retry_delay(
+                            &action,
+                            error,
+                            channel.policy().resume_scope.is_some(),
+                            attempt,
+                        ) else {
                             break result;
                         };
                         // Keep the receiver's checkpoint on transport failures.
@@ -228,12 +330,12 @@ impl Client {
                                 };
                                 let _ = channel.send(msg);
                             }
+                            // A changed snapshot can fail before we send a new
+                            // Upload. The old partial then has no live request ID.
+                            if cancelled || error == FileError::Changed {
+                                action.discard(&channel);
+                            }
                             if cancelled {
-                                if let Action::Download { dest, token, .. } = &action
-                                    && let Some(key) = channel.resume_id(*token)
-                                {
-                                    receive::discard_partial(dest, key, false);
-                                }
                                 Event::Cancelled { id }
                             } else if transfer && channel.closed() {
                                 Event::Interrupted { id }
@@ -257,11 +359,22 @@ impl Client {
     pub fn submit(&self, id: u64, action: Action) -> bool {
         let mut live = self.pending.lock().unwrap();
         let (tx, rx) = oneshot::channel();
-        if live.contains_key(&id) || self.submit.try_send((id, action, rx)).is_err() {
+        if live.contains_key(&id) || self.submit.try_send(Work::Run(id, action, rx)).is_err() {
             return false;
         }
         live.insert(id, Some(tx));
         true
+    }
+
+    // An awaiting transfer has no live request ID. Order the cleanup after
+    // the first directory request so a remote discard can check the account.
+    pub fn discard(&self, action: &Action) {
+        if action
+            .token()
+            .is_some_and(|t| t.state.checkpoint.get().is_some())
+        {
+            let _ = self.submit.try_send(Work::Discard(action.clone()));
+        }
     }
 
     pub fn cancel(&self, id: u64) {
@@ -307,9 +420,13 @@ fn describe(error: FileError) -> String {
             "没有访问权限，请检查对方电脑的权限设置。",
             "Access denied. Check permissions on the remote computer.",
         ),
-        FileError::Changed | FileError::Expired => tr(
-            "文件已改变或选择已失效，请刷新。",
-            "The files changed or expired. Refresh the folder.",
+        FileError::Changed => tr(
+            "源文件或目录已改变，请核对后重新选择。",
+            "The source files or folders changed. Check them and select again.",
+        ),
+        FileError::Expired => tr(
+            "选择或续传记录已失效，请核对目标目录后重新选择。",
+            "The selection or checkpoint expired. Check the destination and select again.",
         ),
         FileError::TooLarge => tr(
             "超出中转文件大小上限。",
@@ -369,6 +486,17 @@ impl Job<'_> {
         if !(dir.is_empty() && matches!(action, List { .. })) && !valid_path(dir) {
             return Err(FileError::Invalid);
         }
+        let checkpoint = action.token().and_then(|token| {
+            self.channel.resume_id(token.id).map(|key| Checkpoint {
+                key,
+                scope: policy.resume_scope,
+            })
+        });
+        let resuming = action
+            .token()
+            .map(|t| t.resume(checkpoint))
+            .transpose()?
+            .unwrap_or(false);
         let mut upload = None;
         let request = match action {
             List { dir } => Msg::List {
@@ -405,14 +533,22 @@ impl Job<'_> {
                 }
             }
             Upload { dir, paths, token } => {
-                let grant = self.channel.offer(paths, &active)?;
+                let resume = if resuming {
+                    Some(policy.resume_scope.ok_or(FileError::Expired)?)
+                } else {
+                    None
+                };
+                let grant = self
+                    .channel
+                    .offer_checked(paths, &token.state.manifest, &active)?;
                 let clip = grant.clip();
                 upload = Some(grant);
                 Msg::Upload {
                     id,
                     dir: dir.clone(),
                     clip,
-                    token: self.channel.policy().verified.then_some(*token),
+                    token: policy.verified.then_some(token.id),
+                    resume,
                 }
             }
         };
@@ -420,6 +556,10 @@ impl Job<'_> {
             return Err(FileError::Expired);
         }
         self.channel.send(request)?;
+        if let Upload { token, .. } = action {
+            // From this point a lost reply cannot prove that nothing was saved.
+            token.remember(checkpoint);
+        }
         let mut offer = None;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
@@ -550,14 +690,15 @@ impl Job<'_> {
                         }
                     };
                     let zh = airhand_host::i18n::is_zh();
-                    let result = if let Some(key) = self.channel.resume_id(*token) {
+                    let result = if let Some(checkpoint) = checkpoint {
+                        token.remember(Some(checkpoint));
                         receive::save_resumable(
                             offer,
                             dest,
                             self.cancel,
                             progress,
                             Some(zh),
-                            key,
+                            (checkpoint.key, resuming),
                             |active| {
                                 let _ = self.events.try_send(Event::Checking {
                                     id: self.id,
@@ -700,11 +841,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_queued_copy_observes_an_uncertain_write_and_rejects_a_changed_peer() {
+        let token = transfer_token();
+        let queued = token.clone();
+        let checkpoint = Checkpoint {
+            key: [1; 32],
+            scope: Some([2; 16]),
+        };
+        assert_eq!(token.resume(Some(checkpoint)), Ok(false));
+        token.remember(Some(checkpoint));
+        assert_eq!(queued.resume(Some(checkpoint)), Ok(true));
+        for changed in [
+            None,
+            Some(Checkpoint {
+                key: [3; 32],
+                ..checkpoint
+            }),
+            Some(Checkpoint {
+                scope: Some([4; 16]),
+                ..checkpoint
+            }),
+            Some(Checkpoint {
+                scope: None,
+                ..checkpoint
+            }),
+        ] {
+            assert_eq!(queued.resume(changed), Err(FileError::Expired));
+        }
+    }
+
+    #[test]
     fn only_confirmed_idempotent_transfers_retry_with_bounded_backoff() {
         let upload = Action::Upload {
             paths: vec![],
             dir: vec![],
-            token: [1; 16],
+            token: [1; 16].into(),
         };
         let rename = Action::Rename {
             dir: vec![],
@@ -777,8 +948,12 @@ mod tests {
         assert!(!client.submit(1, list()));
         assert!(client.submit(2, list()));
         assert!(!client.submit(3, list()));
-        let (_, _, mut first) = queued.recv().unwrap();
-        let (_, _, mut second) = queued.recv().unwrap();
+        let Work::Run(_, _, mut first) = queued.recv().unwrap() else {
+            panic!()
+        };
+        let Work::Run(_, _, mut second) = queued.recv().unwrap() else {
+            panic!()
+        };
         client.cancel(2);
         assert!(matches!(
             first.try_recv(),

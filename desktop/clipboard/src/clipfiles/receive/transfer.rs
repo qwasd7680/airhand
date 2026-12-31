@@ -159,6 +159,9 @@ pub(super) async fn download(
                 .list(path, true)
                 .await
                 .map_err(|e| remote_error(e, is_zh))?;
+            if let Some(attempt) = attempt {
+                attempt.check_tree(&tree)?;
+            }
             check()?;
             if upload {
                 let before = tree.len();

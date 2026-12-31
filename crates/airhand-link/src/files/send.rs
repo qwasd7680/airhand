@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
 use airhand_proto::files::{FileEntry, FileError, FileKind, MAX_DEPTH, MAX_OFFER, MAX_TREE};
+use sha2::{Digest, Sha256};
 
 use super::{Files, Inner, LocalFs, Provider, serve};
 
@@ -214,6 +215,33 @@ impl Selection {
         })
     }
 
+    /// Compare the entire approved selection before reoffering it. The empty
+    /// directory key holds the roots. Each directory's entries are sorted by
+    /// snapshot() or LocalFs::children(), but the map itself has no order.
+    pub(super) fn manifest(&self) -> [u8; 32] {
+        let mut dirs: Vec<_> = self.directories.iter().collect();
+        dirs.sort_unstable_by_key(|(path, _)| *path);
+        let mut hash = Sha256::new();
+        for (parent, entries) in dirs {
+            hash.update((parent.len() as u64).to_le_bytes());
+            for part in parent {
+                hash.update((part.len() as u64).to_le_bytes());
+                hash.update(part.as_bytes());
+            }
+            hash.update((entries.len() as u64).to_le_bytes());
+            for entry in entries {
+                let name = entry.name();
+                hash.update((name.len() as u64).to_le_bytes());
+                hash.update(name.as_bytes());
+                hash.update(entry.kind.code().to_le_bytes());
+                hash.update(entry.size.to_le_bytes());
+                hash.update([entry.mtime.is_some() as u8]);
+                hash.update(entry.mtime.unwrap_or_default().to_le_bytes());
+            }
+        }
+        hash.finalize().into()
+    }
+
     pub(crate) fn publish(self, files: &Files) -> Result<FileSend, FileError> {
         let tracking = Arc::new(Mutex::new(Tracker {
             progress: SendProgress {
@@ -283,4 +311,34 @@ impl Provider for Selection {
         }
         Ok((reader, actual))
     }
+}
+
+#[test]
+fn upload_manifest_is_stable_and_covers_nested_changes() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("airhand-selection-{}", rand::random::<u128>()));
+    let nested = root.join("sub");
+    let file = nested.join("document");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&nested).unwrap();
+    fs::write(&file, b"abc").unwrap();
+    let snapshot = || {
+        Selection::snapshot(std::slice::from_ref(&root), || true, true)
+            .unwrap()
+            .manifest()
+    };
+    let original = snapshot();
+    let repeated = snapshot();
+    fs::write(&file, b"longer").unwrap();
+    let modified = snapshot();
+    fs::rename(&file, nested.join("renamed")).unwrap();
+    let renamed = snapshot();
+    fs::remove_file(nested.join("renamed")).unwrap();
+    let removed = snapshot();
+    fs::remove_dir(nested).unwrap();
+    fs::remove_dir(root).unwrap();
+    assert_eq!(original, repeated);
+    assert_ne!(original, modified);
+    assert_ne!(modified, renamed);
+    assert_ne!(renamed, removed);
 }

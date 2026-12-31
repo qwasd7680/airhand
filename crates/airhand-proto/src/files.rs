@@ -237,6 +237,10 @@ pub enum FileMsg {
         mtime: Option<u64>,
         #[n(6)]
         until: u64,
+        /// Negotiated file manager only. Fetch to EOF on a live direct
+        /// connection, or fail this request so the reader can retry by range.
+        #[cbor(n(7), default, skip_if = "crate::session::is_false")]
+        direct: bool,
     },
     /// 取的一方：取用 `fetch` 可以发到 `until` 了（只往后推）
     #[n(5)]
@@ -290,6 +294,14 @@ pub enum FileMsg {
     Rate(#[n(0)] Option<u64>),
     #[n(12)]
     StopHash(#[n(0)] u64),
+    /// Source bytes hashed so far. Only increasing values extend the wait.
+    #[n(13)]
+    HashProgress {
+        #[n(0)]
+        req: u64,
+        #[n(1)]
+        bytes: u64,
+    },
 }
 
 /// Appended to the existing bulk envelope so older peers can still decode
@@ -306,6 +318,13 @@ pub struct TransferFeatures {
     /// when it does not advertise a separate aggregate batch limit.
     #[cbor(n(3), default, skip_if = "crate::session::is_false")]
     pub auto_segment: bool,
+    /// Opaque lifetime of the receiver's account and receipt cache.
+    /// Only peers with a scope can request a strict resume or scoped discard.
+    #[n(4)]
+    pub resume_scope: Option<[u8; 16]>,
+    /// Supports direct-only fetches to EOF and monotonic hash progress.
+    #[cbor(n(5), default, skip_if = "crate::session::is_false")]
+    pub stream_extensions: bool,
 }
 
 /// Paths are single components relative to the host's published roots. Only
@@ -362,6 +381,9 @@ pub enum ManagerMsg {
         clip: u32,
         #[n(3)]
         token: Option<[u8; 16]>,
+        /// Only a retry that may already have published data sets this.
+        #[n(4)]
+        resume: Option<[u8; 16]>,
     },
     #[n(5)]
     Cancel {
@@ -420,6 +442,16 @@ pub enum ManagerMsg {
         #[n(0)]
         id: u32,
     },
+    /// Abandon an idle upload from a previous connection to the same account.
+    #[n(13)]
+    Discard {
+        #[n(0)]
+        dir: Vec<String>,
+        #[n(1)]
+        token: [u8; 16],
+        #[n(2)]
+        scope: [u8; 16],
+    },
 }
 
 impl FileMsg {
@@ -433,6 +465,7 @@ impl FileMsg {
             | FileMsg::StopHash(_) => SessionLane::Bulk,
             FileMsg::Ready { .. }
             | FileMsg::Digest { .. }
+            | FileMsg::HashProgress { .. }
             | FileMsg::Rate(_)
             | FileMsg::List { .. }
             | FileMsg::Fetch { .. }
@@ -547,8 +580,12 @@ mod tests {
         };
         let decoded: TransferFeatures = minicbor::decode(&minicbor::to_vec(&old).unwrap()).unwrap();
         assert!(!decoded.auto_segment);
+        assert_eq!(decoded.resume_scope, None);
+        assert!(!decoded.stream_extensions);
         let updated = TransferFeatures {
             auto_segment: true,
+            resume_scope: Some([5; 16]),
+            stream_extensions: true,
             ..decoded
         };
         let back: Previous = minicbor::decode(&minicbor::to_vec(updated).unwrap()).unwrap();
@@ -574,6 +611,7 @@ mod tests {
             dir: dir.clone(),
             clip: 2,
             token,
+            resume: token.map(|_| [5; 16]),
         };
         let decoded: FileMsg = minicbor::decode(&minicbor::to_vec(&old).unwrap()).unwrap();
         assert_eq!(decoded, FileMsg::Manager(upload(None), None));
@@ -584,6 +622,8 @@ mod tests {
                 stream: Some(50 << 20),
                 batch: Some(2 << 30),
                 auto_segment: true,
+                resume_scope: Some([5; 16]),
+                stream_extensions: true,
             }),
         );
         let decoded: OldFile = minicbor::decode(&minicbor::to_vec(modern).unwrap()).unwrap();
@@ -600,6 +640,14 @@ mod tests {
             target: None,
         };
         let msgs = [
+            FileMsg::Manager(
+                ManagerMsg::Discard {
+                    dir: vec!["Downloads".into()],
+                    token: [3; 16],
+                    scope: [5; 16],
+                },
+                None,
+            ),
             FileMsg::Hash {
                 req: 7,
                 clip: 3,
@@ -618,6 +666,7 @@ mod tests {
                 error: Some(FileError::Integrity),
             },
             FileMsg::StopHash(9),
+            FileMsg::HashProgress { req: 7, bytes: 5 },
             FileMsg::Rate(Some(1 << 20)),
             FileMsg::Manager(
                 ManagerMsg::Checking {
@@ -654,6 +703,7 @@ mod tests {
                 size: 10,
                 mtime: None,
                 until: WINDOW,
+                direct: true,
             },
             FileMsg::Credit {
                 fetch: 9,

@@ -829,6 +829,7 @@ fn file_formats_keep_their_wire_encoding() {
         size: 3,
         mtime: Some(4),
         until: 5,
+        direct: false,
     }));
     assert_eq!(
         hex(&framing::to_vec(&fetch)),

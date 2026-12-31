@@ -133,6 +133,11 @@ impl Platform for FileSession {
                         })
                     })
                     .ok();
+                if let Some(storage) = &storage
+                    && files.bind_resume_scope(storage.account.scope).is_err()
+                {
+                    return;
+                }
                 let mut manager = Manager {
                     files,
                     storage,
@@ -270,6 +275,19 @@ impl Manager {
             | Msg::Rename { id, .. }
             | Msg::Download { id, .. }
             | Msg::Upload { id, .. } => *id,
+            Msg::Discard { dir, token, scope } => {
+                if self.files.accepts_resume(*scope)
+                    && let Some(key) = self.files.resume_id(*token)
+                    && let Some(storage) = &self.storage
+                {
+                    let _ = storage.account.run(|| {
+                        let folder = storage.directory(dir)?;
+                        receive::discard_partial(folder.path(), key, true);
+                        Ok(())
+                    });
+                }
+                return Ok(());
+            }
             Msg::Cancel { id } | Msg::Finish { id } | Msg::Suspend { id } => {
                 // A stream error can reach the worker before the explicit
                 // cancellation. Clean only its original directory and token.
@@ -364,7 +382,11 @@ impl Manager {
                 dir,
                 clip,
                 token,
+                resume,
             } => {
+                if resume.is_some_and(|scope| !self.files.accepts_resume(scope)) {
+                    return Err(FileError::Expired);
+                }
                 let offer = self
                     .incoming
                     .take()
@@ -413,7 +435,7 @@ impl Manager {
                         cancel,
                         progress,
                         None,
-                        key,
+                        (key, resume.is_some()),
                         |active| {
                             checking.send_replace(active);
                         },
